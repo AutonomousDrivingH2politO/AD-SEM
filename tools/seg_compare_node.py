@@ -28,7 +28,7 @@ Recording: if save_dir is set, writes compare.mp4 + steering.csv (+ PNG per fram
 save_frames:=true) into a timestamped sub-folder.
 
 Run:
-  python3 seg_compare_node_bafe.py --ros-args \
+  python3 seg_compare_node.py --ros-args \
       -p weights:=$HOME/Downloads/TwinLiteNetPlus_weights/large.pth -p save_dir:=$HOME/seg_debug
 """
 import csv
