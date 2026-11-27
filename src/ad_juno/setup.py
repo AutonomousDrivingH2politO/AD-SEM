@@ -51,6 +51,8 @@ setup(
             "fake_odom_node = ad_juno.fake_odom_node:main",
             "waypoint_node = ad_juno.waypoints:main",
             "waypoint_el_node = ad_juno.waypoints_elaborate:main",
+            "seg_node_bafe = ad_juno.seg_node_bafe:main",
+            "path_planning_bafe = ad_juno.path_planning_bafe:main",
         ],
     },
 )
