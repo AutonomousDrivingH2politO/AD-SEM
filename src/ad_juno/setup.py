@@ -36,6 +36,9 @@ setup(
             "path_planning_plus4 = ad_juno.path_planning_plus4:main",
             "path_planning_plus5 = ad_juno.path_planning_plus5:main",
             "seg_node = ad_juno.seg_node:main",
+            "seg_node_bafe = ad_juno.seg_node_bafe:main",
+            "path_planning_bafe = ad_juno.path_planning_bafe:main",
+            "bev_obstacle_planner_bafe = ad_juno.bev_obstacle_planner_bafe:main",
             "throttle_node = ad_juno.throttle_node:main",
             "throttle_node_v2 = ad_juno.throttle_node_v2:main",
             "zed_node = ad_juno.zed_node:main",
@@ -46,6 +49,7 @@ setup(
             "fake_odom_node = ad_juno.fake_odom_node:main",
             "waypoint_node = ad_juno.waypoints:main",
             "waypoint_el_node = ad_juno.waypoints_elaborate:main",
+            "roi_filter_bafe = ad_juno.roi_filter_bafe:main",
         ],
     },
 )

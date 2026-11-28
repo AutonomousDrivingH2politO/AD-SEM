@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'roi_filter = lidar_perception.roi_filter:main',
             'obstacle_detector = lidar_perception.obstacle_detector:main',
+            'carla_odometry = lidar_perception.carla_odometry:main',
         ],
     },
 )
