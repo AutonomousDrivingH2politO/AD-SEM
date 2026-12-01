@@ -37,7 +37,8 @@ class CylinderFilter:
     height_tolerance: float = 0.15
     surface_tolerance: float = 0.04
     cluster_distance: float = 0.20
-    vertical_beam_spacing_degrees: float = 1.33
+    vertical_beam_spacing_degrees: float = 0.10
+    azimuth_resolution_degrees: float = 0.08
     min_visible_height: float = 0.18
     min_arc_degrees: float = 70.0
     min_cluster_points: int = 12
@@ -59,6 +60,8 @@ class CylinderFilter:
             raise ValueError(f"cluster_distance must be at least {VOXEL_SIZE} m")
         if self.vertical_beam_spacing_degrees >= 90:
             raise ValueError("vertical_beam_spacing_degrees must be below 90")
+        if self.azimuth_resolution_degrees >= 180:
+            raise ValueError("azimuth_resolution_degrees must be below 180")
         if self.min_arc_degrees >= 360 or self.min_cluster_points < 3:
             raise ValueError("min_arc_degrees must be below 360 and min_cluster_points at least 3")
 
@@ -95,41 +98,35 @@ class CylinderFilter:
         )
         _, labels = connected_components(graph, directed=False)
         roi_labels = labels[voxel]
-        sample_groups = np.split(np.argsort(labels), np.bincount(labels).cumsum()[:-1])
         point_groups = np.split(np.argsort(roi_labels), np.bincount(roi_labels).cumsum()[:-1])
         obstacles = []
         hits = np.zeros(len(roi), dtype=bool)
-        for sample_indices, indices in zip(sample_groups, point_groups):
+        for indices in point_groups:
             cluster = roi[indices]
-            obstacle = self.classify_cluster(cluster, samples[sample_indices])
+            obstacle = self.classify_cluster(cluster, sensor_xy=sensor_xy)
             obstacles.append(obstacle)
             if include_hits and obstacle.label == "pin":
                 distances = np.linalg.norm(cluster[:, :2] - obstacle.center[:2], axis=1)
                 hits[indices] = np.abs(distances - obstacle.radius) <= self.surface_tolerance
         return obstacles, rows[hits]
 
-    def classify_cluster(self, points, samples=None):
-        """Label one nonempty cluster; use its voxel samples for fitting when provided."""
-        if samples is None:
-            samples = points
+    def classify_cluster(self, points, *, sensor_xy=(0.0, 0.0)):
+        """Label one nonempty cluster of finite points in the geometry frame."""
         lower = points.min(axis=0)
         upper = points.max(axis=0)
         center = (lower + upper) / 2.0
         max_z = self.ground_z + self.height + self.height_tolerance
         max_width = 2.0 * (self.radius + self.radius_tolerance + self.surface_tolerance)
         if (
-            len(samples) >= self.min_cluster_points
+            len(points) >= self.min_cluster_points
             and upper[2] <= max_z
             and (upper[:2] - lower[:2]).max() <= max_width + self.cluster_distance
         ):
-            fit = self._fit_circle(samples, np.random.default_rng(0))
+            fit = self._fit_circle(points, sensor_xy)
             if fit is not None:
                 xy, radius = fit
-                distances = np.linalg.norm(points[:, :2] - xy, axis=1)
-                # A fit over part of a merged cluster must not hide material outside the pin.
-                if distances.max() <= radius + 2.0 * self.surface_tolerance:
-                    return Obstacle((float(xy[0]), float(xy[1]), float(center[2])),
-                                    float(radius), "pin")
+                pin_center = (float(xy[0]), float(xy[1]), float(center[2]))
+                return Obstacle(pin_center, float(radius), "pin")
 
         radius = np.linalg.norm(upper[:2] - lower[:2]) / 2.0
         return Obstacle(tuple(center.tolist()), float(radius), "unknown")
@@ -149,11 +146,20 @@ class CylinderFilter:
         delta[:, 2] *= distance / np.maximum(vertical_distance[a], vertical_distance[b])
         return pairs[np.einsum("ij,ij->i", delta, delta) <= distance ** 2]
 
-    def _fit_circle(self, cluster, rng):
-        """Fit a diameter-constrained circle to the projected visible surface."""
-        xy = cluster[:, :2]
+    def _fit_circle(self, points, sensor_xy):
+        """Fit a circle to one median surface sample per horizontal bearing."""
+        planar = points[:, :2] - sensor_xy
+        bearings = np.arctan2(planar[:, 1], planar[:, 0])
+        bins = np.rint(bearings / radians(self.azimuth_resolution_degrees))
+        groups = np.split(np.argsort(bins), np.unique(bins, return_counts=True)[1].cumsum()[:-1])
+        if len(groups) < self.min_cluster_points:
+            return None
+
+        # A vertical side has a common horizontal range along each bearing.
+        xy = np.array([np.median(points[group, :2], axis=0) for group in groups])
         origin = xy.mean(axis=0)
         xy = xy - origin
+        rng = np.random.default_rng(0)
         a, b, c = xy[rng.integers(len(xy), size=(96, 3))].transpose(1, 0, 2)
         u, v = b - a, c - a
         det = 2.0 * (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
@@ -195,12 +201,7 @@ class CylinderFilter:
         offsets = xy - center
         errors = np.linalg.norm(offsets, axis=1) - radius
         inliers = np.abs(errors) <= self.surface_tolerance
-        if inliers.sum() < min_support:
-            return None
-
-        z = cluster[inliers, 2]
-        max_z = self.ground_z + self.height + self.height_tolerance
-        if np.ptp(z) < self.min_visible_height or z.max() > max_z:
+        if inliers.sum() < min_support or errors.max() > 2.0 * self.surface_tolerance:
             return None
 
         surface = offsets[inliers]
@@ -217,7 +218,13 @@ class CylinderFilter:
         ordered_surface = surface[np.roll(order, -(gap + 1))]
         if _fits_corner(ordered_surface, offsets, errors, self.surface_tolerance):
             return None
-        return center + origin, radius
+
+        center = center + origin
+        radial_errors = np.abs(np.linalg.norm(points[:, :2] - center, axis=1) - radius)
+        heights = points[radial_errors <= self.surface_tolerance, 2]
+        if len(heights) < 2 or np.ptp(heights) < self.min_visible_height:
+            return None
+        return center, radius
 
 
 def _fits_corner(surface, points, circle_errors, tolerance):

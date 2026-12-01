@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from cylinder_samples import cylinder
+from cylinder_samples import cylinder, emx_pin_cloud
 
 from ad_juno.cylinder_filter import CylinderFilter
 
@@ -47,8 +47,8 @@ def test_finds_cylinder_near_the_target_radius():
     np.testing.assert_array_equal(CylinderFilter().hits(points), np.arange(len(points)))
 
 
-def test_finds_cylinder_across_separated_lidar_rings():
-    """Keep side hits even when adjacent vertical beams are over 0.20 m apart."""
+def test_can_override_beam_spacing_for_a_sparse_cloud():
+    """Keep side hits when a non-EMX sensor's adjacent beams are over 0.20 m apart."""
     distance, radius, sensor_height = 10.0, 0.225, 1.45
     azimuth = np.deg2rad(0.2 * np.arange(-15, 16))
     elevation = np.deg2rad(-25.0 + 1.33 * np.arange(32))
@@ -62,7 +62,20 @@ def test_finds_cylinder_across_separated_lidar_rings():
     rings, beams = np.nonzero((0.0 <= z) & (z <= 1.10))
     points = np.column_stack((x[beams], y[beams], z[rings, beams]))
     assert len(points) == 65
-    np.testing.assert_array_equal(CylinderFilter().hits(points), np.arange(len(points)))
+    geometry = CylinderFilter(vertical_beam_spacing_degrees=1.33)
+    np.testing.assert_array_equal(geometry.hits(points), np.arange(len(points)))
+
+
+@pytest.mark.parametrize(("distance", "lateral"), [
+    (3.0, -0.2), (5.0, 0.35), (8.0, 0.0), (10.0, -1.0), (14.0, 0.2),
+])
+def test_fits_a_pin_in_noisy_emx_scans(distance, lateral):
+    """Classify a raycast pin with the 192-beam EMX pattern and 5 cm range noise."""
+    (obstacle,), _ = CylinderFilter().detect(emx_pin_cloud(distance, lateral))
+
+    assert obstacle.label == "pin"
+    assert obstacle.center[:2] == pytest.approx((distance, lateral), abs=0.03)
+    assert obstacle.radius == pytest.approx(0.225, abs=0.03)
 
 
 @pytest.mark.parametrize("points", [
