@@ -68,8 +68,15 @@ class LidarCylinderDetector(Node):
             "geometry_frame": "base_link",
             **asdict(CylinderFilter()),
         }
+        descriptions = {
+            "ground_z": (
+                "Ground elevation in meters in geometry_frame. Set from the measured vehicle "
+                "geometry and calibrated LiDAR mount TF. Zero assumes a ground-level frame."
+            ),
+        }
         parameters = self.declare_parameters("", [
-            (name, value, ParameterDescriptor(read_only=True))
+            (name, value, ParameterDescriptor(read_only=True,
+                                              description=descriptions.get(name, "")))
             for name, value in defaults.items()
         ])
         settings = {parameter.name: parameter.value for parameter in parameters}

@@ -24,11 +24,14 @@ from ad_juno import lidar_cylinder_detector
 from ad_juno.lidar_cylinder_detector import LidarCylinderDetector
 
 
+GROUND_Z = -0.35
+
+
 @pytest.fixture
 def isolated_ros():
     """Keep test traffic off the production cloud and TF topics."""
     namespace = f"/cylinder_detector_test_{uuid4().hex}"
-    args = ["--ros-args", "-r", f"__ns:={namespace}"]
+    args = ["--ros-args", "-r", f"__ns:={namespace}", "-p", f"ground_z:={GROUND_Z}"]
     for topic in ("/rslidar_points", "/lidar/cylinder_hits", "/lidar/objects", "/tf", "/tf_static",
                   "/rosout", "/parameter_events"):
         args += ["-r", f"{topic}:={namespace}{topic}"]
@@ -94,14 +97,14 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
             for tf in available
         ))
 
-        points = cylinder()
+        points = cylinder() + [0.0, 0.0, GROUND_Z]
         fields = [
             PointField(name=name, offset=4 * i, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(("x", "y", "z", "intensity"))
         ]
         # A non-pin return beside the ground hits, with padding at the end of each row.
         height, width, point_step, padding = 8, 19, 16, 8
-        first_row = np.column_stack((points[:width, :2], np.zeros(width)))
+        first_row = np.column_stack((points[:width, :2], np.full(width, GROUND_Z)))
         first_row[1] = [9.5, 1.0, 0.4]
         xyz = (np.vstack((first_row, points)) - translation) @ rotation
         xyz[0] = np.nan
@@ -144,7 +147,7 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         assert unknown.center.x == pytest.approx(9.5)
 
         header = Header(frame_id="base_link", stamp=stamp)
-        cloud = point_cloud2.create_cloud_xyz32(header, [[4.0, 0.0, 0.0]])
+        cloud = point_cloud2.create_cloud_xyz32(header, [[4.0, 0.0, GROUND_Z]])
         publisher.publish(cloud)
         wait_until(lambda: len(received) == len(received_objects) == 1)
         assert received[0].header == header
@@ -166,7 +169,7 @@ def test_detector_limits_waiting_scans_and_drops_expired_ones(monkeypatch, isola
     publish = Mock()
     monkeypatch.setattr(detector.publisher, "publish", publish)
     header = Header(frame_id="rslidar", stamp=Time(seconds=42).to_msg())
-    cloud = point_cloud2.create_cloud_xyz32(header, cylinder())
+    cloud = point_cloud2.create_cloud_xyz32(header, cylinder() + [0.0, 0.0, GROUND_Z])
 
     try:
         limit = lidar_cylinder_detector.MAX_PENDING_CLOUDS
