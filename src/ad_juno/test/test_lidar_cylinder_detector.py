@@ -32,6 +32,7 @@ def isolated_ros():
     """Keep test traffic off the production cloud and TF topics."""
     namespace = f"/cylinder_detector_test_{uuid4().hex}"
     args = ["--ros-args", "-r", f"__ns:={namespace}", "-p", f"ground_z:={GROUND_Z}"]
+    args += ["-p", "footprint_max_x:=3.0"]
     for topic in ("/rslidar_points", "/lidar/cylinder_hits", "/lidar/objects", "/tf", "/tf_static",
                   "/rosout", "/parameter_events"):
         args += ["-r", f"{topic}:={namespace}{topic}"]
@@ -102,10 +103,11 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
             PointField(name=name, offset=4 * i, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(("x", "y", "z", "intensity"))
         ]
-        # A non-pin return beside the ground hits, with padding at the end of each row.
+        # A non-pin return and a vehicle hit beside the ground hits, with row padding.
         height, width, point_step, padding = 8, 19, 16, 8
         first_row = np.column_stack((points[:width, :2], np.full(width, GROUND_Z)))
         first_row[1] = [9.5, 1.0, 0.4]
+        first_row[2] = [2.8, 0.0, GROUND_Z + 0.6]
         xyz = (np.vstack((first_row, points)) - translation) @ rotation
         xyz[0] = np.nan
         rows = np.column_stack((xyz, np.arange(len(xyz)))).astype(">f4")

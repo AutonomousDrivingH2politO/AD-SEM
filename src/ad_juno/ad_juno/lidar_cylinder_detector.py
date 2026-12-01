@@ -73,6 +73,9 @@ class LidarCylinderDetector(Node):
                 "Ground elevation in meters in geometry_frame. Set from the measured vehicle "
                 "geometry and calibrated LiDAR mount TF. Zero assumes a ground-level frame."
             ),
+            "footprint_min_x": "Rear x boundary in meters; match the vehicle costmap footprint.",
+            "footprint_max_x": "Front x boundary in meters; match the vehicle costmap footprint.",
+            "footprint_half_width": "Half-width in meters; match the vehicle costmap footprint.",
         }
         parameters = self.declare_parameters("", [
             (name, value, ParameterDescriptor(read_only=True,

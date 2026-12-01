@@ -136,3 +136,25 @@ def test_keeps_sparse_clusters_without_enough_points_for_a_pin_fit():
 
     assert obstacle.label == "unknown"
     assert obstacle.center == (6.0, 0.2, 1.4)
+
+
+def test_vehicle_footprint_can_be_overridden():
+    """Crop only returns inside the configured vehicle bounds."""
+    inside = [[-0.6, 0.0, 0.5], [2.7, 0.0, 0.5], [1.0, 0.75, 0.5]]
+    outside = [[1.0, 1.4, 0.5], [3.5, 0.0, 0.5]]
+    geometry = CylinderFilter(footprint_min_x=-0.7, footprint_max_x=3.0, footprint_half_width=1.0)
+
+    objects, _ = geometry.detect(np.array(inside + outside))
+
+    np.testing.assert_array_equal(sorted(obj.center for obj in objects), outside)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"footprint_min_x": 2.5},
+    {"footprint_max_x": float("inf")},
+    {"footprint_half_width": 0.0},
+])
+def test_rejects_invalid_footprint(overrides):
+    """Reject invalid bounds instead of silently publishing vehicle returns."""
+    with pytest.raises(ValueError, match="footprint"):
+        CylinderFilter(**overrides)
