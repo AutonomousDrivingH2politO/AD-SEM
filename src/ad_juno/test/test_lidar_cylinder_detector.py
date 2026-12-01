@@ -22,7 +22,7 @@ from ad_juno import lidar_cylinder_detector
 from ad_juno.lidar_cylinder_detector import CylinderFilter, LidarCylinderDetector
 
 
-def cylinder(x=5.0, y=0.0, radius=0.45, bottom=0.32, top=0.92, arc=110.0, layers=7):
+def cylinder(x=5.0, y=0.0, radius=0.225, bottom=0.32, top=0.92, arc=110.0, layers=7):
     """Generate a noisy partial view of a cylinder's side."""
     angles, z = np.meshgrid(
         np.deg2rad(np.linspace(180.0 - arc / 2.0, 180.0 + arc / 2.0, 19)),
@@ -67,9 +67,15 @@ def test_rejects_a_matching_cylinder_beyond_maximum_range():
     np.testing.assert_array_equal(hits, np.arange(len(near)))
 
 
+def test_finds_cylinder_near_the_target_radius():
+    """Treat 0.45 m as the diameter; accept a 0.24 m radius."""
+    points = cylinder(radius=0.24)
+    np.testing.assert_array_equal(CylinderFilter().hits(points), np.arange(len(points)))
+
+
 def test_finds_cylinder_across_separated_lidar_rings():
     """Keep side hits even when adjacent vertical beams are over 0.20 m apart."""
-    distance, radius, sensor_height = 10.0, 0.45, 1.45
+    distance, radius, sensor_height = 10.0, 0.225, 1.45
     azimuth = np.deg2rad(0.2 * np.arange(-15, 16))
     elevation = np.deg2rad(-25.0 + 1.33 * np.arange(32))
     discriminant = radius**2 - (distance * np.sin(azimuth))**2
@@ -81,12 +87,12 @@ def test_finds_cylinder_across_separated_lidar_rings():
     z = sensor_height + np.tan(elevation)[:, None] * ranges
     rings, beams = np.nonzero((0.0 <= z) & (z <= 1.10))
     points = np.column_stack((x[beams], y[beams], z[rings, beams]))
-    assert len(points) == 125
+    assert len(points) == 65
     np.testing.assert_array_equal(CylinderFilter().hits(points), np.arange(len(points)))
 
 
 @pytest.mark.parametrize("points", [
-    cylinder(radius=0.24),
+    cylinder(radius=0.45),
     cylinder(top=0.85, bottom=0.78),
     cylinder(arc=36.0),
     np.random.default_rng(2).uniform([3.0, -3.0, 0.15], [12.0, 3.0, 1.0], size=(30, 3)),
