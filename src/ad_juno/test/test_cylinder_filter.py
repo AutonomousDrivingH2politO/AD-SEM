@@ -90,3 +90,49 @@ def test_rejects_a_box_corner():
     y, z = np.meshgrid(np.linspace(-face_extent, face_extent, 37), np.linspace(0.15, 1.05, 10))
     corner = np.column_stack((4.0 + np.abs(y.ravel()), y.ravel(), z.ravel()))
     assert CylinderFilter().hits(corner).size == 0
+
+
+def test_keeps_box_and_cone_as_unknown_next_to_a_pin():
+    """Report each of three solid objects, even when only one matches the pin."""
+    pin = cylinder()
+    box = np.array([[x, y, z] for x in (8.0, 8.15, 8.3)
+                    for y in (0.0, 0.15, 0.3) for z in (0.2, 0.35, 0.5)])
+    angle, height = np.meshgrid(np.linspace(0.0, np.pi, 16), np.linspace(0.1, 0.45, 6))
+    radius = 0.15 * (1.0 - height.ravel() / 0.5)
+    cone = np.column_stack((11.0 + radius * np.cos(angle.ravel()),
+                            radius * np.sin(angle.ravel()), height.ravel()))
+
+    objects, hits = CylinderFilter().detect(np.vstack((pin, box, cone)), include_hits=True)
+
+    pin_object, box_object, cone_object = sorted(objects, key=lambda obj: obj.center[0])
+    assert [obj.label for obj in (pin_object, box_object, cone_object)] == [
+        "pin", "unknown", "unknown"
+    ]
+    assert pin_object.center[:2] == pytest.approx((5.0, 0.0), abs=0.02)
+    assert pin_object.radius == pytest.approx(0.225, abs=0.02)
+    for obj, points in ((box_object, box), (cone_object, cone)):
+        assert np.linalg.norm(points[:, :2] - obj.center[:2], axis=1).max() <= obj.radius + 1e-10
+    np.testing.assert_array_equal(hits, np.arange(len(pin)))
+
+
+def test_keeps_a_pin_touching_a_wall_as_one_unknown_obstacle():
+    """Keep the entire merged object's extent, including the wall attached to the pin."""
+    pin = cylinder()
+    y, z = np.meshgrid(np.linspace(0.18, 1.0, 20), np.linspace(0.32, 0.92, 7))
+    wall = np.column_stack((np.full(y.size, 4.93), y.ravel(), z.ravel()))
+    points = np.vstack((pin, wall))
+
+    (obstacle,), hits = CylinderFilter().detect(points, include_hits=True)
+
+    assert obstacle.label == "unknown"
+    distances = np.linalg.norm(points[:, :2] - obstacle.center[:2], axis=1)
+    assert distances.max() <= obstacle.radius + 1e-10
+    assert hits.size == 0
+
+
+def test_keeps_sparse_clusters_without_enough_points_for_a_pin_fit():
+    """The classifier's minimum support never removes a cluster from the obstacle list."""
+    (obstacle,), _ = CylinderFilter().detect(np.array([[6.0, 0.2, 1.4]]))
+
+    assert obstacle.label == "unknown"
+    assert obstacle.center == (6.0, 0.2, 1.4)
