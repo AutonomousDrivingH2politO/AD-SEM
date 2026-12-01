@@ -30,6 +30,9 @@ class CylinderFilter:
     ground_z: float = 0.0
     ground_clearance: float = 0.08
     max_range: float = 15.0
+    footprint_min_x: float = -0.443
+    footprint_max_x: float = 2.445
+    footprint_half_width: float = 0.608
     radius_tolerance: float = 0.10
     height_tolerance: float = 0.15
     surface_tolerance: float = 0.04
@@ -40,9 +43,14 @@ class CylinderFilter:
     min_cluster_points: int = 12
 
     def __post_init__(self):
+        signed = {"ground_z", "footprint_min_x", "footprint_max_x"}
         for name, value in asdict(self).items():
-            if not isfinite(value) or (name != "ground_z" and value <= 0):
-                raise ValueError(f"{name} must be finite and positive (ground_z may be negative)")
+            if not isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if name not in signed and value <= 0:
+                raise ValueError(f"{name} must be positive")
+        if self.footprint_min_x >= self.footprint_max_x:
+            raise ValueError("footprint_min_x must be less than footprint_max_x")
         if self.radius_tolerance >= self.radius:
             raise ValueError("radius_tolerance must be less than radius")
         if self.ground_clearance + self.min_visible_height > self.height:
@@ -61,8 +69,10 @@ class CylinderFilter:
     def detect(self, points, sensor_xy=(0.0, 0.0), *, include_hits=False):
         """Return every ROI cluster and optionally the original rows on pin surfaces."""
         x, y, z = points.T
-        # Match the Juno footprint in nav2_local_costmap.yaml.
-        on_vehicle = (-0.443 <= x) & (x <= 2.445) & (np.abs(y) <= 0.608)
+        on_vehicle = (
+            (self.footprint_min_x <= x) & (x <= self.footprint_max_x)
+            & (np.abs(y) <= self.footprint_half_width)
+        )
         # shortcut: assume a flat road; use a local ground model if slopes cause misses.
         rows = np.flatnonzero(
             np.isfinite(points).all(axis=1)
