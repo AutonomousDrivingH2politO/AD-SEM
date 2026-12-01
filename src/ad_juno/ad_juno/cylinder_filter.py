@@ -13,6 +13,15 @@ VOXEL_SIZE = 0.06
 
 
 @dataclass(frozen=True)
+class Obstacle:
+    """A detected object's center, horizontal radius and geometry label."""
+
+    center: tuple[float, float, float]
+    radius: float
+    label: str
+
+
+@dataclass(frozen=True)
 class CylinderFilter:
     """Geometry thresholds in meters, with angles in degrees."""
 
@@ -47,6 +56,10 @@ class CylinderFilter:
 
     def hits(self, points, sensor_xy=(0.0, 0.0)):
         """Return input indices of cylinder hits, with XYZ in the vehicle frame."""
+        return self.detect(points, sensor_xy, include_hits=True)[1]
+
+    def detect(self, points, sensor_xy=(0.0, 0.0), *, include_hits=False):
+        """Return every ROI cluster and optionally the original rows on pin surfaces."""
         x, y, z = points.T
         # Match the Juno footprint in nav2_local_costmap.yaml.
         on_vehicle = (-0.443 <= x) & (x <= 2.445) & (np.abs(y) <= 0.608)
@@ -57,8 +70,8 @@ class CylinderFilter:
             & (np.hypot(x, y) <= self.max_range)
             & ~on_vehicle
         )
-        if len(rows) < self.min_cluster_points:
-            return rows[:0]
+        if not len(rows):
+            return [], rows
 
         roi = points[rows]
         _, representatives, voxel = np.unique(
@@ -71,30 +84,45 @@ class CylinderFilter:
             shape=(len(samples), len(samples)),
         )
         _, labels = connected_components(graph, directed=False)
-        counts = np.bincount(labels)
-        ends = counts.cumsum()
-        order = np.argsort(labels)
         roi_labels = labels[voxel]
+        sample_groups = np.split(np.argsort(labels), np.bincount(labels).cumsum()[:-1])
+        point_groups = np.split(np.argsort(roi_labels), np.bincount(roi_labels).cumsum()[:-1])
+        obstacles = []
         hits = np.zeros(len(roi), dtype=bool)
-        rng = np.random.default_rng(0)
+        for sample_indices, indices in zip(sample_groups, point_groups):
+            cluster = roi[indices]
+            obstacle = self.classify_cluster(cluster, samples[sample_indices])
+            obstacles.append(obstacle)
+            if include_hits and obstacle.label == "pin":
+                distances = np.linalg.norm(cluster[:, :2] - obstacle.center[:2], axis=1)
+                hits[indices] = np.abs(distances - obstacle.radius) <= self.surface_tolerance
+        return obstacles, rows[hits]
+
+    def classify_cluster(self, points, samples=None):
+        """Label one nonempty cluster; use its voxel samples for fitting when provided."""
+        if samples is None:
+            samples = points
+        lower = points.min(axis=0)
+        upper = points.max(axis=0)
+        center = (lower + upper) / 2.0
         max_z = self.ground_z + self.height + self.height_tolerance
         max_width = 2.0 * (self.radius + self.radius_tolerance + self.surface_tolerance)
+        if (
+            len(samples) >= self.min_cluster_points
+            and upper[2] <= max_z
+            and (upper[:2] - lower[:2]).max() <= max_width + self.cluster_distance
+        ):
+            fit = self._fit_circle(samples, np.random.default_rng(0))
+            if fit is not None:
+                xy, radius = fit
+                distances = np.linalg.norm(points[:, :2] - xy, axis=1)
+                # A fit over part of a merged cluster must not hide material outside the pin.
+                if distances.max() <= radius + 2.0 * self.surface_tolerance:
+                    return Obstacle((float(xy[0]), float(xy[1]), float(center[2])),
+                                    float(radius), "pin")
 
-        # shortcut: touching objects form one cluster; split clusters if this causes misses.
-        for label in np.flatnonzero(counts >= self.min_cluster_points):
-            cluster = samples[order[ends[label] - counts[label]:ends[label]]]
-            if np.ptp(cluster[:, :2], axis=0).max() > max_width + self.cluster_distance:
-                continue
-            fit = self._fit_circle(cluster, rng)
-            if fit is None:
-                continue
-
-            center, radius = fit
-            indices = np.flatnonzero(roi_labels == label)
-            offsets = roi[indices, :2] - center
-            surface = np.abs(np.linalg.norm(offsets, axis=1) - radius) <= self.surface_tolerance
-            hits[indices[surface & (roi[indices, 2] <= max_z)]] = True
-        return rows[hits]
+        radius = np.linalg.norm(upper[:2] - lower[:2]) / 2.0
+        return Obstacle(tuple(center.tolist()), float(radius), "unknown")
 
     def _neighbors(self, samples, sensor_xy):
         """Find nearby samples while allowing for wider vertical beam gaps at range."""
