@@ -1,0 +1,206 @@
+"""Fit upright cylinders in XYZ point clouds without ROS dependencies."""
+
+from dataclasses import asdict, dataclass
+from math import isfinite, pi, radians, tan
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+
+VOXEL_SIZE = 0.06
+
+
+@dataclass(frozen=True)
+class CylinderFilter:
+    """Geometry thresholds in meters, with angles in degrees."""
+
+    radius: float = 0.225
+    height: float = 1.10
+    ground_z: float = 0.0
+    ground_clearance: float = 0.08
+    max_range: float = 15.0
+    radius_tolerance: float = 0.10
+    height_tolerance: float = 0.15
+    surface_tolerance: float = 0.04
+    cluster_distance: float = 0.20
+    vertical_beam_spacing_degrees: float = 1.33
+    min_visible_height: float = 0.18
+    min_arc_degrees: float = 70.0
+    min_cluster_points: int = 12
+
+    def __post_init__(self):
+        for name, value in asdict(self).items():
+            if not isfinite(value) or (name != "ground_z" and value <= 0):
+                raise ValueError(f"{name} must be finite and positive (ground_z may be negative)")
+        if self.radius_tolerance >= self.radius:
+            raise ValueError("radius_tolerance must be less than radius")
+        if self.ground_clearance + self.min_visible_height > self.height:
+            raise ValueError("ground_clearance + min_visible_height must fit within height")
+        if self.cluster_distance < VOXEL_SIZE:
+            raise ValueError(f"cluster_distance must be at least {VOXEL_SIZE} m")
+        if self.vertical_beam_spacing_degrees >= 90:
+            raise ValueError("vertical_beam_spacing_degrees must be below 90")
+        if self.min_arc_degrees >= 360 or self.min_cluster_points < 3:
+            raise ValueError("min_arc_degrees must be below 360 and min_cluster_points at least 3")
+
+    def hits(self, points, sensor_xy=(0.0, 0.0)):
+        """Return input indices of cylinder hits, with XYZ in the vehicle frame."""
+        x, y, z = points.T
+        # Match the Juno footprint in nav2_local_costmap.yaml.
+        on_vehicle = (-0.443 <= x) & (x <= 2.445) & (np.abs(y) <= 0.608)
+        # shortcut: assume a flat road; use a local ground model if slopes cause misses.
+        rows = np.flatnonzero(
+            np.isfinite(points).all(axis=1)
+            & (z > self.ground_z + self.ground_clearance)
+            & (np.hypot(x, y) <= self.max_range)
+            & ~on_vehicle
+        )
+        if len(rows) < self.min_cluster_points:
+            return rows[:0]
+
+        roi = points[rows]
+        _, representatives, voxel = np.unique(
+            np.floor(roi / VOXEL_SIZE), axis=0, return_index=True, return_inverse=True
+        )
+        samples = roi[representatives]
+        neighbors = self._neighbors(samples, sensor_xy)
+        graph = csr_matrix(
+            (np.ones(len(neighbors), dtype=bool), (neighbors[:, 0], neighbors[:, 1])),
+            shape=(len(samples), len(samples)),
+        )
+        _, labels = connected_components(graph, directed=False)
+        counts = np.bincount(labels)
+        ends = counts.cumsum()
+        order = np.argsort(labels)
+        roi_labels = labels[voxel]
+        hits = np.zeros(len(roi), dtype=bool)
+        rng = np.random.default_rng(0)
+        max_z = self.ground_z + self.height + self.height_tolerance
+        max_width = 2.0 * (self.radius + self.radius_tolerance + self.surface_tolerance)
+
+        # shortcut: touching objects form one cluster; split clusters if this causes misses.
+        for label in np.flatnonzero(counts >= self.min_cluster_points):
+            cluster = samples[order[ends[label] - counts[label]:ends[label]]]
+            if np.ptp(cluster[:, :2], axis=0).max() > max_width + self.cluster_distance:
+                continue
+            fit = self._fit_circle(cluster, rng)
+            if fit is None:
+                continue
+
+            center, radius = fit
+            indices = np.flatnonzero(roi_labels == label)
+            offsets = roi[indices, :2] - center
+            surface = np.abs(np.linalg.norm(offsets, axis=1) - radius) <= self.surface_tolerance
+            hits[indices[surface & (roi[indices, 2] <= max_z)]] = True
+        return rows[hits]
+
+    def _neighbors(self, samples, sensor_xy):
+        """Find nearby samples while allowing for wider vertical beam gaps at range."""
+        distance = self.cluster_distance
+        sensor_range = np.linalg.norm(samples[:, :2] - sensor_xy, axis=1)
+        # Leave room for the variation in spacing with elevation and sensor pitch.
+        beam_gap = 1.1 * sensor_range * tan(radians(self.vertical_beam_spacing_degrees))
+        vertical_distance = np.maximum(distance, beam_gap)
+        scaled = samples.astype(float, copy=True)
+        scaled[:, 2] *= distance / vertical_distance.max()
+        pairs = cKDTree(scaled).query_pairs(distance, output_type="ndarray")
+        a, b = pairs.T
+        delta = samples[a].astype(float) - samples[b]
+        delta[:, 2] *= distance / np.maximum(vertical_distance[a], vertical_distance[b])
+        return pairs[np.einsum("ij,ij->i", delta, delta) <= distance ** 2]
+
+    def _fit_circle(self, cluster, rng):
+        """Fit a diameter-constrained circle to the projected visible surface."""
+        xy = cluster[:, :2]
+        origin = xy.mean(axis=0)
+        xy = xy - origin
+        a, b, c = xy[rng.integers(len(xy), size=(96, 3))].transpose(1, 0, 2)
+        u, v = b - a, c - a
+        det = 2.0 * (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+        valid = np.abs(det) > 1e-6
+        a, u, v, det = a[valid], u[valid], v[valid], det[valid]
+        u_sq, v_sq = (u * u).sum(axis=1), (v * v).sum(axis=1)
+        offsets = np.column_stack((
+            u_sq * v[:, 1] - v_sq * u[:, 1],
+            u[:, 0] * v_sq - v[:, 0] * u_sq,
+        )) / det[:, None]
+        radii = np.linalg.norm(offsets, axis=1)
+        valid = np.abs(radii - self.radius) <= self.radius_tolerance
+        if not valid.any():
+            return None
+
+        centers = a[valid] + offsets[valid]
+        residuals = np.abs(
+            np.linalg.norm(xy[None, :, :] - centers[:, None, :], axis=2) - radii[valid, None]
+        )
+        inliers = residuals <= self.surface_tolerance
+        support = inliers.sum(axis=1)
+        best = support.argmax()
+        min_support = max(self.min_cluster_points, 0.65 * len(xy))
+        if support[best] < min_support:
+            return None
+
+        # Refit on the inliers to avoid relying on the radius from just three hits.
+        surface = xy[inliers[best]]
+        design = np.column_stack((2.0 * surface, np.ones(len(surface))))
+        solution, _, rank, _ = np.linalg.lstsq(design, (surface * surface).sum(axis=1), rcond=None)
+        center = solution[:2]
+        radius_squared = center @ center + solution[2]
+        if rank < 3 or radius_squared <= 0:
+            return None
+        radius = np.sqrt(radius_squared)
+        if abs(radius - self.radius) > self.radius_tolerance:
+            return None
+
+        offsets = xy - center
+        errors = np.linalg.norm(offsets, axis=1) - radius
+        inliers = np.abs(errors) <= self.surface_tolerance
+        if inliers.sum() < min_support:
+            return None
+
+        z = cluster[inliers, 2]
+        max_z = self.ground_z + self.height + self.height_tolerance
+        if np.ptp(z) < self.min_visible_height or z.max() > max_z:
+            return None
+
+        surface = offsets[inliers]
+        angles = np.arctan2(surface[:, 1], surface[:, 0])
+        order = np.argsort(angles)
+        angles = angles[order]
+        gaps = np.diff(np.append(angles, angles[0] + 2.0 * pi))
+        gap = gaps.argmax()
+        visible_arc = 2.0 * pi - gaps[gap]
+        if visible_arc < radians(self.min_arc_degrees):
+            return None
+
+        # Start just after the largest gap so each visible face is contiguous.
+        ordered_surface = surface[np.roll(order, -(gap + 1))]
+        if _fits_corner(ordered_surface, offsets, errors, self.surface_tolerance):
+            return None
+        return center + origin, radius
+
+
+def _fits_corner(surface, points, circle_errors, tolerance):
+    """Reject two near-perpendicular faces if they fit much better than a circle."""
+    min_side = max(4, len(surface) // 6)
+    if len(surface) < 2 * min_side:
+        return False
+
+    # Score both models on the whole cluster and cap the cost of outliers, e.g. lid hits.
+    max_cost = tolerance ** 2
+    circle_cost = np.minimum(circle_errors ** 2, max_cost).sum()
+    for split in np.linspace(min_side, len(surface) - min_side, 13, dtype=int):
+        a, b = surface[:split], surface[split:]
+        origins = np.stack((a.mean(axis=0), b.mean(axis=0)))
+        a, b = a - origins[0], b - origins[1]
+        _, axes = np.linalg.eigh([a.T @ a, b.T @ b])
+        normals = axes[:, :, 0]
+        if abs(normals[0] @ normals[1]) >= 0.5:
+            continue
+        distances = np.einsum("ijk,ik->ij", points - origins[:, None, :], normals)
+        corner_cost = np.minimum(np.square(distances).min(axis=0), max_cost).sum()
+        if corner_cost < 0.75 * circle_cost:
+            return True
+    return False
