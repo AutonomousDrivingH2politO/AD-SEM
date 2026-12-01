@@ -6,6 +6,8 @@ from time import monotonic
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Point
+from lidar_obstacle_msgs.msg import Obstacle, ObstacleArray
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
@@ -14,6 +16,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import dtype_from_fields
+from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformException, TransformListener
 from tf2_sensor_msgs.tf2_sensor_msgs import transform_points
 
@@ -54,13 +57,14 @@ def _read_cloud(cloud):
 
 
 class LidarCylinderDetector(Node):
-    """Publish the source hits that match the cylinder geometry."""
+    """Publish clustered obstacles and an optional cloud of source pin hits."""
 
     def __init__(self):
         super().__init__("lidar_cylinder_detector")
         defaults = {
             "input_topic": "/rslidar_points",
             "output_topic": "/lidar/cylinder_hits",
+            "objects_topic": "/lidar/objects",
             "geometry_frame": "base_link",
             **asdict(CylinderFilter()),
         }
@@ -71,11 +75,15 @@ class LidarCylinderDetector(Node):
         settings = {parameter.name: parameter.value for parameter in parameters}
         input_topic = settings.pop("input_topic")
         output_topic = settings.pop("output_topic")
+        objects_topic = settings.pop("objects_topic")
         self.geometry_frame = settings.pop("geometry_frame")
         if not self.geometry_frame or self.geometry_frame.startswith("/"):
             raise ValueError("geometry_frame must be a nonempty TF frame without a leading slash")
-        if self.resolve_topic_name(input_topic) == self.resolve_topic_name(output_topic):
-            raise ValueError("input_topic and output_topic must differ")
+        topics = [self.resolve_topic_name(topic) for topic in (input_topic, objects_topic)]
+        if output_topic:
+            topics.append(self.resolve_topic_name(output_topic))
+        if len(topics) != len(set(topics)):
+            raise ValueError("input_topic, objects_topic and output_topic must differ")
 
         self.geometry = CylinderFilter(**settings)
         self.tf_buffer = Buffer(node=self)
@@ -84,7 +92,10 @@ class LidarCylinderDetector(Node):
         self.tf_retry = self.create_timer(
             TF_RETRY_SECONDS, self._publish_pending, clock=Clock(clock_type=ClockType.STEADY_TIME)
         )
-        self.publisher = self.create_publisher(PointCloud2, output_topic, 1)
+        self.objects_publisher = self.create_publisher(ObstacleArray, objects_topic, 1)
+        self.publisher = (
+            self.create_publisher(PointCloud2, output_topic, 1) if output_topic else None
+        )
         self.subscription = self.create_subscription(
             PointCloud2, input_topic, self._on_cloud, qos_profile_sensor_data
         )
@@ -128,15 +139,29 @@ class LidarCylinderDetector(Node):
                     f"Skipping cloud with invalid timestamp: {exc}", throttle_duration_sec=5.0
                 )
             else:
-                self._publish_hits(cloud, records, rows, points, transform)
+                self._publish_obstacles(cloud, records, rows, points, transform)
             self.pending_clouds.popleft()
 
-    def _publish_hits(self, cloud, records, rows, points, transform):
+    def _publish_obstacles(self, cloud, records, rows, points, transform):
         sensor_xy = (0.0, 0.0)
         if transform is not None:
             points = transform_points(points, transform)
             sensor_xy = (transform.translation.x, transform.translation.y)
-        hits = rows[self.geometry.hits(points, sensor_xy)]
+        obstacles, hits = self.geometry.detect(
+            points, sensor_xy, include_hits=self.publisher is not None
+        )
+        self.objects_publisher.publish(ObstacleArray(
+            header=Header(stamp=cloud.header.stamp, frame_id=self.geometry_frame),
+            obstacles=[
+                Obstacle(center=Point(x=obj.center[0], y=obj.center[1], z=obj.center[2]),
+                         radius=obj.radius, label=obj.label)
+                for obj in obstacles
+            ],
+        ))
+        if self.publisher is None:
+            return
+
+        hits = rows[hits]
         data = records[np.unravel_index(hits, records.shape)].tobytes()
         self.publisher.publish(PointCloud2(
             header=cloud.header,

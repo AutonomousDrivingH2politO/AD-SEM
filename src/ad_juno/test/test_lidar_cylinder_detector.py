@@ -10,6 +10,7 @@ import pytest
 import rclpy
 from cylinder_samples import cylinder
 from geometry_msgs.msg import TransformStamped
+from lidar_obstacle_msgs.msg import ObstacleArray
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -28,7 +29,7 @@ def isolated_ros():
     """Keep test traffic off the production cloud and TF topics."""
     namespace = f"/cylinder_detector_test_{uuid4().hex}"
     args = ["--ros-args", "-r", f"__ns:={namespace}"]
-    for topic in ("/rslidar_points", "/lidar/cylinder_hits", "/tf", "/tf_static",
+    for topic in ("/rslidar_points", "/lidar/cylinder_hits", "/lidar/objects", "/tf", "/tf_static",
                   "/rosout", "/parameter_events"):
         args += ["-r", f"{topic}:={namespace}{topic}"]
     rclpy.init(args=args)
@@ -47,8 +48,10 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
     executor.add_node(detector)
     executor.add_node(peer)
     received = []
+    received_objects = []
     publisher = peer.create_publisher(PointCloud2, "/rslidar_points", qos_profile_sensor_data)
     peer.create_subscription(PointCloud2, "/lidar/cylinder_hits", received.append, 1)
+    peer.create_subscription(ObstacleArray, "/lidar/objects", received_objects.append, 1)
     broadcaster = TransformBroadcaster(peer)
 
     def wait_until(condition):
@@ -81,7 +84,8 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
 
         wait_until(lambda: broadcaster.pub_tf.get_subscription_count() > 0
                    and publisher.get_subscription_count() > 0
-                   and detector.publisher.get_subscription_count() > 0)
+                   and detector.publisher.get_subscription_count() > 0
+                   and detector.objects_publisher.get_subscription_count() > 0)
         broadcaster.sendTransform(available)
         wait_until(lambda: all(
             detector.tf_buffer.can_transform(
@@ -95,10 +99,11 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
             PointField(name=name, offset=4 * i, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(("x", "y", "z", "intensity"))
         ]
-        # A nonmatching row before the cylinder and padding at the end of each row.
+        # A non-pin return beside the ground hits, with padding at the end of each row.
         height, width, point_step, padding = 8, 19, 16, 8
-        z_ground = np.column_stack((points[:width, :2], np.zeros(width)))
-        xyz = (np.vstack((z_ground, points)) - translation) @ rotation
+        first_row = np.column_stack((points[:width, :2], np.zeros(width)))
+        first_row[1] = [9.5, 1.0, 0.4]
+        xyz = (np.vstack((first_row, points)) - translation) @ rotation
         xyz[0] = np.nan
         rows = np.column_stack((xyz, np.arange(len(xyz)))).astype(">f4")
         row_step = width * point_step + padding
@@ -118,8 +123,9 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
             wait_until(lambda: on_cloud.called)
             assert on_cloud.call_args.args[0].header == cloud.header
             publish.assert_not_called()
+            assert not received_objects
             broadcaster.sendTransform(newer)
-        wait_until(lambda: len(received) == 1)
+        wait_until(lambda: len(received) == len(received_objects) == 1)
         output = received.pop()
         assert output.header == cloud.header
         assert output.fields == fields
@@ -127,14 +133,25 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         assert (output.height, output.width) == (1, len(points))
         assert output.row_step == len(points) * point_step
         assert bytes(output.data) == rows[width:].tobytes()
+        objects = received_objects.pop()
+        assert objects.header == Header(frame_id="base_link", stamp=stamp)
+        pin, unknown = sorted(objects.obstacles, key=lambda obj: obj.center.x)
+        assert pin.label == "pin"
+        assert pin.center.x == pytest.approx(5.0, abs=0.02)
+        assert pin.center.y == pytest.approx(0.0, abs=0.02)
+        assert pin.radius == pytest.approx(0.225, abs=0.02)
+        assert unknown.label == "unknown"
+        assert unknown.center.x == pytest.approx(9.5)
 
         header = Header(frame_id="base_link", stamp=stamp)
         cloud = point_cloud2.create_cloud_xyz32(header, [[4.0, 0.0, 0.0]])
         publisher.publish(cloud)
-        wait_until(lambda: len(received) == 1)
+        wait_until(lambda: len(received) == len(received_objects) == 1)
         assert received[0].header == header
         assert received[0].width == received[0].row_step == 0
         assert not received[0].data
+        assert received_objects[0].header == header
+        assert not received_objects[0].obstacles
     finally:
         executor.shutdown()
         peer.destroy_node()

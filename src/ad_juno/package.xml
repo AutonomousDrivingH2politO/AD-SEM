@@ -57,6 +57,8 @@
     <!--depend>shared_objects</depend-->
   <depend>tf2_geometry_msgs</depend>
   <depend>nav2_msgs</depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>lidar_obstacle_msgs</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>sensor_msgs_py</exec_depend>
