@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from cylinder_samples import cylinder, emx_pin_cloud
 
+from ad_juno import cylinder_filter
 from ad_juno.cylinder_filter import CylinderFilter
 
 
@@ -171,3 +172,21 @@ def test_rejects_invalid_footprint(overrides):
     """Reject invalid bounds instead of silently publishing vehicle returns."""
     with pytest.raises(ValueError, match="footprint"):
         CylinderFilter(**overrides)
+
+
+@pytest.mark.skipif(cylinder_filter.crop_and_voxelize is None, reason="build the C++ extension")
+def test_native_crop_and_voxels_preserve_the_numpy_row_mapping(monkeypatch):
+    """Keep the same accepted rows and first representative of each occupied voxel."""
+    rng = np.random.default_rng(42)
+    points = rng.uniform((-16., -16., -0.5), (16., 16., 1.5), size=(3_000, 3))
+    points = np.vstack((points, points + 0.001, [[5., 0.0, np.inf], [np.nan, 0.0, 0.5]]))
+    geometry = CylinderFilter(ground_z=-0.25, footprint_max_x=3.0)
+    rows, representatives, inverse = geometry._crop_voxels(points)
+
+    monkeypatch.setattr(cylinder_filter, "crop_and_voxelize", None)
+    expected_rows, expected_representatives, expected_inverse = geometry._crop_voxels(points)
+
+    np.testing.assert_array_equal(rows, expected_rows)
+    np.testing.assert_array_equal(
+        representatives[inverse], expected_representatives[expected_inverse]
+    )

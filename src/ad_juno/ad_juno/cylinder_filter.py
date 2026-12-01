@@ -8,6 +8,13 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+try:
+    from ad_juno._crop_voxel import crop_and_voxelize
+except ModuleNotFoundError as exc:
+    if exc.name != "ad_juno._crop_voxel":
+        raise
+    crop_and_voxelize = None
+
 
 VOXEL_SIZE = 0.06
 
@@ -71,25 +78,11 @@ class CylinderFilter:
 
     def detect(self, points, sensor_xy=(0.0, 0.0), *, include_hits=False):
         """Return every ROI cluster and optionally the original rows on pin surfaces."""
-        x, y, z = points.T
-        on_vehicle = (
-            (self.footprint_min_x <= x) & (x <= self.footprint_max_x)
-            & (np.abs(y) <= self.footprint_half_width)
-        )
-        # shortcut: assume a flat road; use a local ground model if slopes cause misses.
-        rows = np.flatnonzero(
-            np.isfinite(points).all(axis=1)
-            & (z > self.ground_z + self.ground_clearance)
-            & (np.hypot(x, y) <= self.max_range)
-            & ~on_vehicle
-        )
+        rows, representatives, voxel = self._crop_voxels(points)
         if not len(rows):
             return [], rows
 
         roi = points[rows]
-        _, representatives, voxel = np.unique(
-            np.floor(roi / VOXEL_SIZE), axis=0, return_index=True, return_inverse=True
-        )
         samples = roi[representatives]
         neighbors = self._neighbors(samples, sensor_xy)
         graph = csr_matrix(
@@ -98,7 +91,8 @@ class CylinderFilter:
         )
         _, labels = connected_components(graph, directed=False)
         roi_labels = labels[voxel]
-        point_groups = np.split(np.argsort(roi_labels), np.bincount(roi_labels).cumsum()[:-1])
+        order = np.argsort(roi_labels, kind="stable")
+        point_groups = np.split(order, np.bincount(roi_labels).cumsum()[:-1])
         obstacles = []
         hits = np.zeros(len(roi), dtype=bool)
         for indices in point_groups:
@@ -109,6 +103,31 @@ class CylinderFilter:
                 distances = np.linalg.norm(cluster[:, :2] - obstacle.center[:2], axis=1)
                 hits[indices] = np.abs(distances - obstacle.radius) <= self.surface_tolerance
         return obstacles, rows[hits]
+
+    def _crop_voxels(self, points):
+        # shortcut: assume a flat road; use a local ground model if slopes cause misses.
+        ground_limit = self.ground_z + self.ground_clearance
+        if crop_and_voxelize is not None:
+            return crop_and_voxelize(
+                points, ground_limit, self.max_range, self.footprint_min_x, self.footprint_max_x,
+                self.footprint_half_width, VOXEL_SIZE
+            )
+
+        # Keep the source-only geometry usable without building the C++ extension.
+        points = points.astype(float, copy=False)
+        x, y, z = points.T
+        on_vehicle = (
+            (self.footprint_min_x <= x) & (x <= self.footprint_max_x)
+            & (np.abs(y) <= self.footprint_half_width)
+        )
+        rows = np.flatnonzero(
+            np.isfinite(points).all(axis=1) & (z > ground_limit)
+            & (np.hypot(x, y) <= self.max_range) & ~on_vehicle
+        )
+        _, representatives, voxel = np.unique(
+            np.floor(points[rows] / VOXEL_SIZE), axis=0, return_index=True, return_inverse=True
+        )
+        return rows, representatives, voxel
 
     def classify_cluster(self, points, *, sensor_xy=(0.0, 0.0)):
         """Label one nonempty cluster of finite points in the geometry frame."""
@@ -138,6 +157,8 @@ class CylinderFilter:
         # Leave room for the variation in spacing with elevation and sensor pitch.
         beam_gap = 1.1 * sensor_range * tan(radians(self.vertical_beam_spacing_degrees))
         vertical_distance = np.maximum(distance, beam_gap)
+        if vertical_distance.max() == distance:
+            return cKDTree(samples).query_pairs(distance, output_type="ndarray")
         scaled = samples.astype(float, copy=True)
         scaled[:, 2] *= distance / vertical_distance.max()
         pairs = cKDTree(scaled).query_pairs(distance, output_type="ndarray")
