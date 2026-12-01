@@ -3,6 +3,7 @@ import open3d as o3d
 import rclpy
 
 from geometry_msgs.msg import Point
+from lidar_obstacle_msgs.msg import Obstacle, ObstacleArray
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -10,6 +11,8 @@ from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 from tf2_ros import Buffer, TransformListener, TransformException
 from visualization_msgs.msg import Marker, MarkerArray
+
+from ad_juno.cylinder_filter import CylinderFilter
 
 
 CLUSTER_COLORS = [
@@ -57,6 +60,8 @@ class ObstacleDetector(Node):
             PointCloud2, "/lidar/obstacles", qos_profile_sensor_data
         )
         self.box_pub = self.create_publisher(MarkerArray, "/lidar/boxes", 10)
+        self.objects_pub = self.create_publisher(ObstacleArray, "/lidar/objects", 1)
+        self.pin_filter = CylinderFilter()
 
         self.scan_parts = []  # list of (timestamp_ns, xyz, header)
         self.scan_window_ns = 200_000_000
@@ -159,10 +164,15 @@ class ObstacleDetector(Node):
 
         cloud = o3d.geometry.PointCloud()
         cloud.points = o3d.utility.Vector3dVector(xyz)
-        cloud = cloud.voxel_down_sample(0.15)
-        xyz = np.asarray(cloud.points)
+        # Keep the existing voxel grid but retain the raw returns for the pin fit.
+        voxel_size = 0.15
+        sampled, _, source_rows = cloud.voxel_down_sample_and_trace(
+            voxel_size, cloud.get_min_bound() - voxel_size / 2.0,
+            cloud.get_max_bound() + voxel_size / 2.0,
+        )
+        samples = np.asarray(sampled.points)
 
-        candidates = xyz[xyz[:, 2] < -0.5]
+        candidates = samples[samples[:, 2] < -0.5]
         if len(candidates) < 100:
             self.get_logger().warn("Not enough ground candidates")
             self.box_pub.publish(self.clear_boxes())
@@ -180,27 +190,44 @@ class ObstacleDetector(Node):
             self.box_pub.publish(self.clear_boxes())
             return
 
-        distances = np.abs(xyz @ normal + plane[3]) / norm
-        ground_mask = (distances < 0.18) & (xyz[:, 2] < -0.5)
-        obstacles = xyz[~ground_mask]
+        distances = np.abs(samples @ normal + plane[3]) / norm
+        # With a downward-tilted LiDAR, distant road points can be high in sensor Z.
+        obstacle_voxels = np.flatnonzero(distances >= 0.18)
+        obstacles = samples[obstacle_voxels]
 
         obstacle_msg = point_cloud2.create_cloud_xyz32(
             header, obstacles.astype(np.float32)
         )
         self.cloud_pub.publish(obstacle_msg)
 
-        markers = self.clear_boxes()
-        if len(obstacles) < 10:
-            self.box_pub.publish(markers)
-            return
+        # Fit in a ground-level frame; publish the center back in the scan frame.
+        direction = np.copysign(1.0, normal[2]) / norm
+        normal = normal * direction
+        ground_origin = -plane[3] * direction * normal
+        forward = np.array([1.0, 0.0, 0.0]) - normal[0] * normal
+        forward /= np.linalg.norm(forward)
+        ground_basis = np.column_stack((forward, np.cross(normal, forward), normal))
 
-        obs_cloud = o3d.geometry.PointCloud()
-        obs_cloud.points = o3d.utility.Vector3dVector(obstacles)
-        labels = np.asarray(obs_cloud.cluster_dbscan(eps=0.7, min_points=10))
+        markers = self.clear_boxes()
+        objects = ObstacleArray(header=header)
+        labels = np.full(len(obstacles), -1)
+        if len(obstacles) >= 10:
+            obs_cloud = o3d.geometry.PointCloud()
+            obs_cloud.points = o3d.utility.Vector3dVector(obstacles)
+            labels = np.asarray(obs_cloud.cluster_dbscan(eps=0.7, min_points=10))
         num_clusters = max(0, int(labels.max()) + 1) if len(labels) else 0
 
         for cluster_id in range(num_clusters):
-            cluster = obstacles[labels == cluster_id]
+            members = labels == cluster_id
+            cluster = obstacles[members]
+            rows = np.concatenate([source_rows[i] for i in obstacle_voxels[members]])
+            level_points = (xyz[rows] - ground_origin) @ ground_basis
+            fit = self.pin_filter.classify_cluster(level_points)
+            location = np.asarray(fit.center) @ ground_basis.T + ground_origin
+            objects.obstacles.append(Obstacle(
+                center=Point(x=float(location[0]), y=float(location[1]), z=float(location[2])),
+                radius=fit.radius, label=fit.label,
+            ))
             if len(cluster) < 10:
                 continue
             minimum, maximum = cluster.min(axis=0), cluster.max(axis=0)
@@ -250,6 +277,16 @@ class ObstacleDetector(Node):
                     f"center={center.round(2)} | size={size.round(2)}"
                 )
 
+        # DBSCAN noise still represents returns above the ground; keep each occupied voxel.
+        for i in obstacle_voxels[labels < 0]:
+            points = (xyz[np.asarray(source_rows[i])] - ground_origin) @ ground_basis
+            minimum, maximum = points.min(axis=0), points.max(axis=0)
+            center = ((minimum + maximum) / 2.0) @ ground_basis.T + ground_origin
+            objects.obstacles.append(Obstacle(
+                center=Point(x=float(center[0]), y=float(center[1]), z=float(center[2])),
+                radius=float(np.linalg.norm(maximum[:2] - minimum[:2]) / 2.0), label="unknown",
+            ))
+        self.objects_pub.publish(objects)
         self.box_pub.publish(markers)
         if self.frame_count % 10 == 0:
             self.get_logger().info(
