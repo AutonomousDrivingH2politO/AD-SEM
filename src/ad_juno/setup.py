@@ -42,6 +42,7 @@ setup(
             "throttle_node_v2 = ad_juno.throttle_node_v2:main",
             "zed_node = ad_juno.zed_node:main",
             "obstacle_avoidance = ad_juno.obstacle_avoidance:main",
+            "lidar_cylinder_detector = ad_juno.lidar_cylinder_detector:main",
             "old_obstacle_avoidance = ad_juno.old_obstacle_avoidance:main",
             "steering_node = ad_juno.steering_node:main",
             "video_test = ad_juno.webcam_node:main",
