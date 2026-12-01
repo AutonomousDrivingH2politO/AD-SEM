@@ -33,7 +33,7 @@ MAX_PENDING_CLOUDS = 8
 class CylinderFilter:
     """Geometry thresholds in meters, with angles in degrees."""
 
-    radius: float = 0.45
+    radius: float = 0.225
     height: float = 1.10
     ground_z: float = 0.0
     ground_clearance: float = 0.08
