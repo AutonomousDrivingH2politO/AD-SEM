@@ -17,6 +17,7 @@ except ModuleNotFoundError as exc:
 
 
 VOXEL_SIZE = 0.06
+MAX_UNKNOWN_RADIUS = 0.25
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,9 @@ class CylinderFilter:
         for indices in point_groups:
             cluster = roi[indices]
             obstacle = self.classify_cluster(cluster, sensor_xy=sensor_xy)
+            if obstacle.label == "unknown" and obstacle.radius > MAX_UNKNOWN_RADIUS:
+                obstacles.extend(_cover_unknown(cluster))
+                continue
             obstacles.append(obstacle)
             if include_hits and obstacle.label == "pin":
                 distances = np.linalg.norm(cluster[:, :2] - obstacle.center[:2], axis=1)
@@ -246,6 +250,21 @@ class CylinderFilter:
         if len(heights) < 2 or np.ptp(heights) < self.min_visible_height:
             return None
         return center, radius
+
+
+def _cover_unknown(points):
+    """Cover a large cluster with bounded circles centred on occupied returns."""
+    # Leave half the radius for gaps between returns in the same cluster.
+    cell_width = MAX_UNKNOWN_RADIUS / np.sqrt(2.0)
+    cells, cell_ids = np.unique(
+        np.floor(points[:, :2] / cell_width), axis=0, return_inverse=True
+    )
+    lower = np.full((len(cells), 3), np.inf)
+    upper = np.full_like(lower, -np.inf)
+    np.minimum.at(lower, cell_ids, points)
+    np.maximum.at(upper, cell_ids, points)
+    centers = ((lower + upper) / 2.0).tolist()
+    return [Obstacle(tuple(center), MAX_UNKNOWN_RADIUS, "unknown") for center in centers]
 
 
 def _fits_corner(surface, points, circle_errors, tolerance):

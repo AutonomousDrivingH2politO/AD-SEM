@@ -129,19 +129,41 @@ def test_keeps_box_and_cone_as_unknown_next_to_a_pin():
     np.testing.assert_array_equal(hits, np.arange(len(pin)))
 
 
-def test_keeps_a_pin_touching_a_wall_as_one_unknown_obstacle():
+def test_keeps_a_pin_touching_a_wall_as_unknown_obstacles():
     """Keep the entire merged object's extent, including the wall attached to the pin."""
     pin = cylinder()
     y, z = np.meshgrid(np.linspace(0.18, 1.0, 20), np.linspace(0.32, 0.92, 7))
     wall = np.column_stack((np.full(y.size, 4.93), y.ravel(), z.ravel()))
     points = np.vstack((pin, wall))
 
-    (obstacle,), hits = CylinderFilter().detect(points, include_hits=True)
+    obstacles, hits = CylinderFilter().detect(points, include_hits=True)
 
-    assert obstacle.label == "unknown"
-    distances = np.linalg.norm(points[:, :2] - obstacle.center[:2], axis=1)
-    assert distances.max() <= obstacle.radius + 1e-10
+    assert len(obstacles) > 1
+    assert_unknown_cover(obstacles, points[:, :2])
     assert hits.size == 0
+
+
+@pytest.mark.parametrize("heading", [0.0, np.pi / 6])
+def test_long_barrier_stays_off_the_centerline(heading):
+    """Cover a 10 m barrier without turning it into a road-blocking circle."""
+    start = np.array([3.0, 3.0])
+    direction = np.array([np.cos(heading), np.sin(heading)])
+    xy = start + np.linspace(0.0, 10.0, 101)[:, None] * direction
+    wall = np.column_stack((np.tile(xy, (3, 1)), np.repeat([0.2, 0.35, 0.5], len(xy))))
+
+    obstacles, _ = CylinderFilter().detect(wall)
+
+    assert len(obstacles) > 1
+    assert_unknown_cover(obstacles, start + np.linspace(0.0, 10.0, 1001)[:, None] * direction)
+    assert min(obj.center[1] - obj.radius for obj in obstacles) >= 2.75
+
+
+def assert_unknown_cover(obstacles, points_xy):
+    """Check that the circles cover the obstacle with a bounded radius."""
+    assert all(obj.label == "unknown" and obj.radius <= 0.25 for obj in obstacles)
+    centers = np.array([obj.center[:2] for obj in obstacles])
+    distances = np.linalg.norm(points_xy[:, None, :] - centers, axis=2)
+    assert (distances <= np.array([obj.radius for obj in obstacles]) + 1e-10).any(axis=1).all()
 
 
 def test_keeps_sparse_clusters_without_enough_points_for_a_pin_fit():
