@@ -10,7 +10,7 @@ Then:
 Nodes:
   roi_filter_bafe       /carla/ego/lidar/point_cloud -> /lidar/roi   (|y| <= lidar_y_half, original keeps 5 m)
   carla_odometry        odom -> ego TF (needed by the obstacle_detector deskew)
-  obstacle_detector     /lidar/roi -> /lidar/obstacles, /lidar/boxes
+  obstacle_detector     /lidar/roi -> /lidar/objects (pin/unknown), /lidar/obstacles, /lidar/boxes
   seg_node_bafe         camera -> /camera/segmented_image   (use_camera:=false to skip)
   bev_obstacle_planner_bafe   mask + obstacles -> steering, /bev_planner/debug
   (the same map is also published as nav_msgs/OccupancyGrid on /bev_planner/grid, frame 'ego', for RViz)
