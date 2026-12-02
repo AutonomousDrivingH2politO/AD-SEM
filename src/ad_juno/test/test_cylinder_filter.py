@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from cylinder_samples import cylinder, emx_pin_cloud
+from cylinder_samples import cylinder, emx_cone_cloud, emx_pin_cloud
 
 from ad_juno import cylinder_filter
 from ad_juno.cylinder_filter import CylinderFilter
@@ -19,7 +19,7 @@ def test_finds_two_partial_cylinders_and_prunes_vehicle():
 
 def test_prunes_ground_hits_close_to_a_cylinder():
     """Exclude the low row even when it could join the detected cylinder."""
-    points = cylinder(bottom=0.04, top=0.75, layers=8)
+    points = cylinder(bottom=0.04, top=0.94, layers=10)
     expected = np.flatnonzero(points[:, 2] > 0.08)
     np.testing.assert_array_equal(CylinderFilter().hits(points), expected)
 
@@ -70,13 +70,42 @@ def test_can_override_beam_spacing_for_a_sparse_cloud():
 @pytest.mark.parametrize(("distance", "lateral"), [
     (3.0, -0.2), (5.0, 0.35), (8.0, 0.0), (10.0, -1.0), (14.0, 0.2),
 ])
-def test_fits_a_pin_in_noisy_emx_scans(distance, lateral):
-    """Classify a raycast pin with the 192-beam EMX pattern and 5 cm range noise."""
-    (obstacle,), _ = CylinderFilter().detect(emx_pin_cloud(distance, lateral))
+@pytest.mark.parametrize("noise", [0.025, 0.05])
+def test_fits_a_pin_in_noisy_emx_scans(distance, lateral, noise):
+    """Classify a raycast pin with the 192-beam EMX pattern and noisy ranges."""
+    (obstacle,), _ = CylinderFilter().detect(emx_pin_cloud(distance, lateral, noise=noise))
 
     assert obstacle.label == "pin"
     assert obstacle.center[:2] == pytest.approx((distance, lateral), abs=0.03)
     assert obstacle.radius == pytest.approx(0.225, abs=0.03)
+
+
+@pytest.mark.parametrize("ground_z", [0.0, 0.5])
+def test_short_noisy_emx_cone_stays_unknown(ground_z):
+    """A cone that fits a circle still has too low a top above the road."""
+    points, sensor_xy = emx_cone_cloud()
+    points[:, 2] += ground_z
+    geometry = CylinderFilter(ground_z=ground_z)
+
+    obstacles, hits = geometry.detect(points, sensor_xy, include_hits=True)
+
+    assert obstacles and all(obj.label == "unknown" for obj in obstacles)
+    assert hits.size == 0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pin_at_minimum_top_height_is_inclusive(dtype):
+    """Keep the cutoff inclusive in both point formats when ground is offset."""
+    geometry = CylinderFilter(ground_z=1.21)
+    points = (cylinder() + [0.0, 0.0, geometry.ground_z]).astype(dtype)
+    cutoff = dtype(geometry.ground_z + geometry.min_pin_top_height)
+    points[:, 2] = np.minimum(points[:, 2], cutoff)
+    (obstacle,), _ = geometry.detect(points)
+    assert obstacle.label == "pin"
+
+    points[:, 2] = np.minimum(points[:, 2], np.nextafter(cutoff, dtype(-np.inf)))
+    (obstacle,), _ = geometry.detect(points)
+    assert obstacle.label == "unknown"
 
 
 @pytest.mark.parametrize("points", [

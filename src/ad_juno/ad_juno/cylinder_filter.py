@@ -51,6 +51,7 @@ class CylinderFilter:
     min_visible_height: float = 0.18
     min_arc_degrees: float = 70.0
     min_cluster_points: int = 12
+    min_pin_top_height: float = 0.80
 
     def __post_init__(self):
         signed = {"ground_z", "footprint_min_x", "footprint_max_x"}
@@ -65,6 +66,10 @@ class CylinderFilter:
             raise ValueError("radius_tolerance must be less than radius")
         if self.ground_clearance + self.min_visible_height > self.height:
             raise ValueError("ground_clearance + min_visible_height must fit within height")
+        if not self.ground_clearance < self.min_pin_top_height <= self.height:
+            raise ValueError(
+                "min_pin_top_height must be above ground_clearance and at most height"
+            )
         if self.cluster_distance < VOXEL_SIZE:
             raise ValueError(f"cluster_distance must be at least {VOXEL_SIZE} m")
         if self.vertical_beam_spacing_degrees >= 90:
@@ -150,11 +155,14 @@ class CylinderFilter:
         lower = points.min(axis=0)
         upper = points.max(axis=0)
         center = (lower + upper) / 2.0
+        # Compare in the cloud's precision so rounding does not exclude the cutoff.
+        height_type = np.result_type(upper.dtype, np.float32).type
+        min_z = height_type(self.ground_z + self.min_pin_top_height)
         max_z = self.ground_z + self.height + self.height_tolerance
         max_width = 2.0 * (self.radius + self.radius_tolerance + self.surface_tolerance)
         if (
             len(points) >= self.min_cluster_points
-            and upper[2] <= max_z
+            and min_z <= upper[2] <= max_z
             and (upper[:2] - lower[:2]).max() <= max_width + self.cluster_distance
         ):
             fit = self._fit_circle(points, sensor_xy)
