@@ -103,11 +103,12 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
             PointField(name=name, offset=4 * i, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(("x", "y", "z", "intensity"))
         ]
-        # A non-pin return and a vehicle hit beside the ground hits, with row padding.
+        # A barrier, a stray return and a vehicle hit beside the ground hits.
         height, width, point_step, padding = 8, 19, 16, 8
         first_row = np.column_stack((points[:width, :2], np.full(width, GROUND_Z)))
-        first_row[1] = [9.5, 1.0, 0.4]
+        first_row[1] = [10.5, -1.0, GROUND_Z + 0.09]
         first_row[2] = [2.8, 0.0, GROUND_Z + 0.6]
+        first_row[3:10] = [[9.5, y, 0.4] for y in np.linspace(1.0, 1.6, 7)]
         xyz = (np.vstack((first_row, points)) - translation) @ rotation
         xyz[0] = np.nan
         rows = np.column_stack((xyz, np.arange(len(xyz)))).astype(">f4")
@@ -140,13 +141,14 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         assert bytes(output.data) == rows[width:].tobytes()
         objects = received_objects.pop()
         assert objects.header == Header(frame_id="base_link", stamp=stamp)
-        pin, unknown = sorted(objects.obstacles, key=lambda obj: obj.center.x)
+        pin, *unknowns = sorted(objects.obstacles, key=lambda obj: obj.center.x)
         assert pin.label == "pin"
         assert pin.center.x == pytest.approx(5.0, abs=0.02)
         assert pin.center.y == pytest.approx(0.0, abs=0.02)
         assert pin.radius == pytest.approx(0.225, abs=0.02)
-        assert unknown.label == "unknown"
-        assert unknown.center.x == pytest.approx(9.5)
+        assert len(unknowns) > 1
+        assert all(obj.label == "unknown" and obj.radius <= 0.25 for obj in unknowns)
+        assert [obj.center.x for obj in unknowns] == pytest.approx([9.5] * len(unknowns))
 
         header = Header(frame_id="base_link", stamp=stamp)
         cloud = point_cloud2.create_cloud_xyz32(header, [[4.0, 0.0, GROUND_Z]])

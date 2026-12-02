@@ -17,6 +17,7 @@ except ModuleNotFoundError as exc:
 
 
 VOXEL_SIZE = 0.06
+MIN_UNKNOWN_POINTS = 3
 MAX_UNKNOWN_RADIUS = 0.25
 
 
@@ -78,7 +79,7 @@ class CylinderFilter:
         return self.detect(points, sensor_xy, include_hits=True)[1]
 
     def detect(self, points, sensor_xy=(0.0, 0.0), *, include_hits=False):
-        """Return every ROI cluster and optionally the original rows on pin surfaces."""
+        """Return supported ROI obstacles and optionally the original rows on pin surfaces."""
         rows, representatives, voxel = self._crop_voxels(points)
         if not len(rows):
             return [], rows
@@ -92,8 +93,14 @@ class CylinderFilter:
         )
         _, labels = connected_components(graph, directed=False)
         roi_labels = labels[voxel]
-        order = np.argsort(roi_labels, kind="stable")
-        point_groups = np.split(order, np.bincount(roi_labels).cumsum()[:-1])
+        counts = np.bincount(roi_labels)
+        supported = counts >= MIN_UNKNOWN_POINTS
+        if not supported.any():
+            return [], rows[:0]
+
+        supported_rows = np.flatnonzero(supported[roi_labels])
+        order = supported_rows[np.argsort(roi_labels[supported_rows], kind="stable")]
+        point_groups = np.split(order, counts[supported].cumsum()[:-1])
         obstacles = []
         hits = np.zeros(len(roi), dtype=bool)
         for indices in point_groups:

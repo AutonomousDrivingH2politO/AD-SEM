@@ -166,12 +166,18 @@ def assert_unknown_cover(obstacles, points_xy):
     assert (distances <= np.array([obj.radius for obj in obstacles]) + 1e-10).any(axis=1).all()
 
 
-def test_keeps_sparse_clusters_without_enough_points_for_a_pin_fit():
-    """The classifier's minimum support never removes a cluster from the obstacle list."""
-    (obstacle,), _ = CylinderFilter().detect(np.array([[6.0, 0.2, 1.4]]))
+def test_keeps_supported_sparse_clusters_but_ignores_stray_returns():
+    """Drop isolated points and pairs while retaining three-point objects."""
+    stray = [[x, y, 0.09] for x in np.linspace(3.0, 12.0, 8)
+             for y in np.linspace(-2.0, 2.0, 5)]
+    pair = [[6.0, 3.0, 0.10], [6.06, 3.0, 0.10]]
+    sparse = [[6.0, -3.04, 0.10], [6.0, -3.0, 0.22], [6.0, -2.96, 0.34]]
+    geometry = CylinderFilter()
 
+    assert geometry.detect(np.array(stray + pair))[0] == []
+    (obstacle,), _ = geometry.detect(np.array(stray + pair + sparse))
     assert obstacle.label == "unknown"
-    assert obstacle.center == (6.0, 0.2, 1.4)
+    assert obstacle.center == pytest.approx((6.0, -3.0, 0.22))
 
 
 def test_vehicle_footprint_can_be_overridden():
@@ -180,9 +186,10 @@ def test_vehicle_footprint_can_be_overridden():
     outside = [[1.0, 1.4, 0.5], [3.5, 0.0, 0.5]]
     geometry = CylinderFilter(footprint_min_x=-0.7, footprint_max_x=3.0, footprint_half_width=1.0)
 
-    objects, _ = geometry.detect(np.array(inside + outside))
+    points = np.array(inside + outside)[:, None, :] + [[0, 0, -0.1], [0, 0, 0], [0, 0, 0.1]]
+    objects, _ = geometry.detect(points.reshape(-1, 3))
 
-    np.testing.assert_array_equal(sorted(obj.center for obj in objects), outside)
+    np.testing.assert_allclose(sorted(obj.center for obj in objects), outside)
 
 
 @pytest.mark.parametrize("overrides", [
