@@ -1,11 +1,11 @@
 """Fit upright cylinders in XYZ point clouds without ROS dependencies."""
 
 from dataclasses import asdict, dataclass
-from math import isfinite, pi, radians, tan
+from math import ceil, isfinite, pi, radians, tan
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, minimum_spanning_tree
 from scipy.spatial import cKDTree
 
 try:
@@ -107,6 +107,11 @@ class CylinderFilter:
             cluster = roi[indices]
             obstacle = self.classify_cluster(cluster, sensor_xy=sensor_xy)
             if obstacle.label == "unknown" and obstacle.radius > MAX_UNKNOWN_RADIUS:
+                if self.cluster_distance > MAX_UNKNOWN_RADIUS:
+                    sample_ids = np.unique(voxel[indices])
+                    cluster = _bridge_unknown_gaps(
+                        cluster, samples[sample_ids], graph[sample_ids][:, sample_ids]
+                    )
                 obstacles.extend(_cover_unknown(cluster))
                 continue
             obstacles.append(obstacle)
@@ -257,6 +262,22 @@ class CylinderFilter:
         if len(heights) < 2 or np.ptp(heights) < self.min_visible_height:
             return None
         return center, radius
+
+
+def _bridge_unknown_gaps(points, samples, graph):
+    """Keep long cluster links covered without filling space between every pair."""
+    edges = graph.tocoo()
+    xy = samples[:, :2].astype(float, copy=False)
+    lengths = np.linalg.norm(xy[edges.row] - xy[edges.col], axis=1)
+    # Keep vertical links in the sparse tree even though their XY length is zero.
+    edges.data = np.maximum(lengths, np.finfo(float).eps)
+    tree = minimum_spanning_tree(edges).tocoo()
+    wide = tree.data > MAX_UNKNOWN_RADIUS
+    bridges = [
+        np.linspace(samples[start], samples[end], ceil(length / MAX_UNKNOWN_RADIUS) + 1)[1:-1]
+        for start, end, length in zip(tree.row[wide], tree.col[wide], tree.data[wide])
+    ]
+    return np.vstack([points, *bridges]) if bridges else points
 
 
 def _cover_unknown(points):

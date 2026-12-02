@@ -158,6 +158,21 @@ def test_long_barrier_stays_off_the_centerline(heading):
     assert min(obj.center[1] - obj.radius for obj in obstacles) >= 2.75
 
 
+@pytest.mark.parametrize(("distance", "positions"), [
+    (0.30, [3.54, 3.71, 3.92, 4.06]),
+    (0.90, [3.0, 3.6, 4.2]),
+])
+def test_wide_cluster_links_keep_continuous_barrier_coverage(distance, positions):
+    """Keep connected spans covered even when cluster links exceed a circle radius."""
+    xy = np.column_stack((positions, positions))
+    wall = np.column_stack((xy, np.full(len(xy), 0.25)))
+
+    obstacles, _ = CylinderFilter(cluster_distance=distance).detect(wall)
+
+    assert len(obstacles) > 1
+    assert_unknown_cover(obstacles, np.linspace(xy[0], xy[-1], 1001))
+
+
 def assert_unknown_cover(obstacles, points_xy):
     """Check that the circles cover the obstacle with a bounded radius."""
     assert all(obj.label == "unknown" and obj.radius <= 0.25 for obj in obstacles)
