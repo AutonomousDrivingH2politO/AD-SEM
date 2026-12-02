@@ -1,7 +1,7 @@
 import os
 from glob import glob
 
-from setuptools import find_packages, setup
+from setuptools import Extension, find_packages, setup
 
 package_name = "ad_juno"
 
@@ -9,6 +9,9 @@ setup(
     name=package_name,
     version="0.0.0",
     packages=find_packages(exclude=["test"]),
+    ext_modules=[
+        Extension("ad_juno._crop_voxel", ["ad_juno/_crop_voxel.cpp"], language="c++"),
+    ],
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
@@ -42,6 +45,7 @@ setup(
             "throttle_node_v2 = ad_juno.throttle_node_v2:main",
             "zed_node = ad_juno.zed_node:main",
             "obstacle_avoidance = ad_juno.obstacle_avoidance:main",
+            "lidar_cylinder_detector = ad_juno.lidar_cylinder_detector:main",
             "old_obstacle_avoidance = ad_juno.old_obstacle_avoidance:main",
             "steering_node = ad_juno.steering_node:main",
             "video_test = ad_juno.webcam_node:main",
