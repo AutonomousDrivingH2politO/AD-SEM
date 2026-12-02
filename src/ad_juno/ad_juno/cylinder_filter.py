@@ -52,6 +52,8 @@ class CylinderFilter:
     min_arc_degrees: float = 70.0
     min_cluster_points: int = 12
     min_pin_top_height: float = 0.80
+    min_unknown_points: int = MIN_UNKNOWN_POINTS
+    max_unknown_radius: float = MAX_UNKNOWN_RADIUS
 
     def __post_init__(self):
         signed = {"ground_z", "footprint_min_x", "footprint_max_x"}
@@ -78,6 +80,11 @@ class CylinderFilter:
             raise ValueError("azimuth_resolution_degrees must be below 180")
         if self.min_arc_degrees >= 360 or self.min_cluster_points < 3:
             raise ValueError("min_arc_degrees must be below 360 and min_cluster_points at least 3")
+        if self.min_unknown_points != int(self.min_unknown_points):
+            raise ValueError("min_unknown_points must be an integer")
+        # A sub-voxel circle diameter can explode the number of gap-bridging samples.
+        if self.max_unknown_radius < VOXEL_SIZE / 2:
+            raise ValueError(f"max_unknown_radius must be at least {VOXEL_SIZE / 2} m")
 
     def hits(self, points, sensor_xy=(0.0, 0.0)):
         """Return input indices of cylinder hits, with XYZ in the vehicle frame."""
@@ -99,7 +106,7 @@ class CylinderFilter:
         _, labels = connected_components(graph, directed=False)
         roi_labels = labels[voxel]
         counts = np.bincount(roi_labels)
-        supported = counts >= MIN_UNKNOWN_POINTS
+        supported = counts >= min(self.min_unknown_points, self.min_cluster_points)
         if not supported.any():
             return [], rows[:0]
 
@@ -108,17 +115,22 @@ class CylinderFilter:
         point_groups = np.split(order, counts[supported].cumsum()[:-1])
         obstacles = []
         hits = np.zeros(len(roi), dtype=bool)
+        max_radius = self.max_unknown_radius
         for indices in point_groups:
             cluster = roi[indices]
             obstacle = self.classify_cluster(cluster, sensor_xy=sensor_xy)
-            if obstacle.label == "unknown" and obstacle.radius > MAX_UNKNOWN_RADIUS:
-                if self.cluster_distance > MAX_UNKNOWN_RADIUS:
-                    sample_ids = np.unique(voxel[indices])
-                    cluster = _bridge_unknown_gaps(
-                        cluster, samples[sample_ids], graph[sample_ids][:, sample_ids]
-                    )
-                obstacles.extend(_cover_unknown(cluster))
-                continue
+            if obstacle.label == "unknown":
+                if len(indices) < self.min_unknown_points:
+                    continue
+                if obstacle.radius > max_radius:
+                    if self.cluster_distance > max_radius:
+                        sample_ids = np.unique(voxel[indices])
+                        sample_graph = graph[sample_ids][:, sample_ids]
+                        cluster = _bridge_unknown_gaps(
+                            cluster, samples[sample_ids], sample_graph, max_radius
+                        )
+                    obstacles.extend(_cover_unknown(cluster, max_radius))
+                    continue
             obstacles.append(obstacle)
             if include_hits and obstacle.label == "pin":
                 distances = np.linalg.norm(cluster[:, :2] - obstacle.center[:2], axis=1)
@@ -272,7 +284,7 @@ class CylinderFilter:
         return center, radius
 
 
-def _bridge_unknown_gaps(points, samples, graph):
+def _bridge_unknown_gaps(points, samples, graph, radius):
     """Keep long cluster links covered without filling space between every pair."""
     edges = graph.tocoo()
     xy = samples[:, :2].astype(float, copy=False)
@@ -280,18 +292,18 @@ def _bridge_unknown_gaps(points, samples, graph):
     # Keep vertical links in the sparse tree even though their XY length is zero.
     edges.data = np.maximum(lengths, np.finfo(float).eps)
     tree = minimum_spanning_tree(edges).tocoo()
-    wide = tree.data > MAX_UNKNOWN_RADIUS
+    wide = tree.data > radius
     bridges = [
-        np.linspace(samples[start], samples[end], ceil(length / MAX_UNKNOWN_RADIUS) + 1)[1:-1]
+        np.linspace(samples[start], samples[end], ceil(length / radius) + 1)[1:-1]
         for start, end, length in zip(tree.row[wide], tree.col[wide], tree.data[wide])
     ]
     return np.vstack([points, *bridges]) if bridges else points
 
 
-def _cover_unknown(points):
+def _cover_unknown(points, radius):
     """Cover a large cluster with bounded circles centred on occupied returns."""
     # Leave half the radius for gaps between returns in the same cluster.
-    cell_width = MAX_UNKNOWN_RADIUS / np.sqrt(2.0)
+    cell_width = radius / np.sqrt(2.0)
     cells = np.floor(points[:, :2] / cell_width)
     order = np.lexsort((cells[:, 1], cells[:, 0]))
     x, y = cells[order].T
@@ -301,7 +313,7 @@ def _cover_unknown(points):
     lower = np.minimum.reduceat(grouped, starts, axis=0, dtype=float)
     upper = np.maximum.reduceat(grouped, starts, axis=0, dtype=float)
     centers = ((lower + upper) / 2.0).tolist()
-    return [Obstacle(tuple(center), MAX_UNKNOWN_RADIUS, "unknown") for center in centers]
+    return [Obstacle(tuple(center), radius, "unknown") for center in centers]
 
 
 def _fits_corner(surface, points, circle_errors, tolerance):

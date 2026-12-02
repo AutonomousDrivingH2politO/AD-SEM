@@ -77,6 +77,11 @@ class LidarCylinderDetector(Node):
             "footprint_max_x": "Front x boundary in meters; match the vehicle costmap footprint.",
             "footprint_half_width": "Half-width in meters; match the vehicle costmap footprint.",
             "min_pin_top_height": "Minimum observed top above ground_z in meters for a pin.",
+            "min_unknown_points": "Minimum number of returns in an unknown obstacle cluster.",
+            "max_unknown_radius": (
+                "Maximum published radius in meters for an unknown obstacle; "
+                f"at least {cylinder_filter.VOXEL_SIZE / 2} m (half the voxel size)."
+            ),
         }
         parameters = self.declare_parameters("", [
             (name, value, ParameterDescriptor(read_only=True,

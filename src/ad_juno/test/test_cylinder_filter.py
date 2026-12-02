@@ -247,6 +247,19 @@ def test_rejects_invalid_footprint(overrides):
         CylinderFilter(**overrides)
 
 
+@pytest.mark.parametrize(("name", "value"), [
+    ("min_unknown_points", 0),
+    ("min_unknown_points", 2.5),
+    ("max_unknown_radius", 0.0),
+    ("max_unknown_radius", 1e-20),
+    ("max_unknown_radius", float("inf")),
+])
+def test_rejects_invalid_unknown_limits(name, value):
+    """Reject invalid point counts and radii below the supported resolution."""
+    with pytest.raises(ValueError, match=name):
+        CylinderFilter(**{name: value})
+
+
 @pytest.mark.skipif(cylinder_filter.crop_and_voxelize is None, reason="build the C++ extension")
 def test_native_crop_and_voxels_preserve_the_numpy_row_mapping(monkeypatch):
     """Keep the same accepted rows and first representative of each occupied voxel."""

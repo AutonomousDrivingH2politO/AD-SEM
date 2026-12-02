@@ -28,7 +28,7 @@ GROUND_Z = -0.35
 
 
 @pytest.fixture
-def isolated_ros():
+def isolated_ros(request):
     """Keep test traffic off the production cloud and TF topics."""
     namespace = f"/cylinder_detector_test_{uuid4().hex}"
     args = ["--ros-args", "-r", f"__ns:={namespace}", "-p", f"ground_z:={GROUND_Z}"]
@@ -36,11 +36,21 @@ def isolated_ros():
     for topic in ("/rslidar_points", "/lidar/cylinder_hits", "/lidar/objects", "/tf", "/tf_static",
                   "/rosout", "/parameter_events"):
         args += ["-r", f"{topic}:={namespace}{topic}"]
+    for override in getattr(request, "param", ()):
+        args += ["-p", override]
     rclpy.init(args=args)
     try:
         yield args
     finally:
         rclpy.shutdown()
+
+
+def wait_until(executor, condition):
+    """Wait for DDS discovery or an expected message."""
+    deadline = time.monotonic() + 5.0
+    while not condition() and time.monotonic() < deadline:
+        executor.spin_once(timeout_sec=0.05)
+    assert condition()
 
 
 @pytest.mark.parametrize("late_tf", [False, True], ids=["available_tf", "late_tf"])
@@ -57,12 +67,6 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
     peer.create_subscription(PointCloud2, "/lidar/cylinder_hits", received.append, 1)
     peer.create_subscription(ObstacleArray, "/lidar/objects", received_objects.append, 1)
     broadcaster = TransformBroadcaster(peer)
-
-    def wait_until(condition):
-        deadline = time.monotonic() + 5.0
-        while not condition() and time.monotonic() < deadline:
-            executor.spin_once(timeout_sec=0.05)
-        assert condition()
 
     try:
         angle = 0.55
@@ -86,12 +90,12 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         newer.transform.translation.z += 3.0
         available = [earlier] if late_tf else [transform, newer]
 
-        wait_until(lambda: broadcaster.pub_tf.get_subscription_count() > 0
+        wait_until(executor, lambda: broadcaster.pub_tf.get_subscription_count() > 0
                    and publisher.get_subscription_count() > 0
                    and detector.publisher.get_subscription_count() > 0
                    and detector.objects_publisher.get_subscription_count() > 0)
         broadcaster.sendTransform(available)
-        wait_until(lambda: all(
+        wait_until(executor, lambda: all(
             detector.tf_buffer.can_transform(
                 "base_link", "rslidar", Time.from_msg(tf.header.stamp)
             )
@@ -126,12 +130,12 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         monkeypatch.setattr(detector.publisher, "publish", publish)
         publisher.publish(cloud)
         if late_tf:
-            wait_until(lambda: on_cloud.called)
+            wait_until(executor, lambda: on_cloud.called)
             assert on_cloud.call_args.args[0].header == cloud.header
             publish.assert_not_called()
             assert not received_objects
             broadcaster.sendTransform(newer)
-        wait_until(lambda: len(received) == len(received_objects) == 1)
+        wait_until(executor, lambda: len(received) == len(received_objects) == 1)
         output = received.pop()
         assert output.header == cloud.header
         assert output.fields == fields
@@ -153,12 +157,55 @@ def test_detector_uses_scan_time_tf_and_preserves_source_hits(late_tf, monkeypat
         header = Header(frame_id="base_link", stamp=stamp)
         cloud = point_cloud2.create_cloud_xyz32(header, [[4.0, 0.0, GROUND_Z]])
         publisher.publish(cloud)
-        wait_until(lambda: len(received) == len(received_objects) == 1)
+        wait_until(executor, lambda: len(received) == len(received_objects) == 1)
         assert received[0].header == header
         assert received[0].width == received[0].row_step == 0
         assert not received[0].data
         assert received_objects[0].header == header
         assert not received_objects[0].obstacles
+    finally:
+        executor.shutdown()
+        peer.destroy_node()
+        detector.destroy_node()
+
+
+@pytest.mark.parametrize(
+    "isolated_ros", [("min_unknown_points:=140", "max_unknown_radius:=0.075")], indirect=True,
+)
+def test_unknown_limits_apply_to_published_obstacles(isolated_ros):
+    """Drop undersupported unknowns and cover a barrier without filtering its neighboring pin."""
+    executor = SingleThreadedExecutor()
+    detector = LidarCylinderDetector()
+    peer = Node("peer", cli_args=isolated_ros, use_global_arguments=False)
+    executor.add_node(detector)
+    executor.add_node(peer)
+    received = []
+    publisher = peer.create_publisher(PointCloud2, "/rslidar_points", qos_profile_sensor_data)
+    peer.create_subscription(ObstacleArray, "/lidar/objects", received.append, 1)
+    try:
+        pin = cylinder() + [0.0, 0.0, GROUND_Z]
+        sparse = [[8.0, -1.02, 0.2], [8.0, -1.0, 0.2], [8.0, -0.98, 0.2]]
+        samples = np.array([[9.5, 1.0, 0.4], [9.5, 1.18, 0.4], [9.5, 1.36, 0.4]])
+        barrier = np.repeat(samples, 50, axis=0)
+        assert len(pin) < 140 <= len(barrier)
+        header = Header(frame_id="base_link", stamp=Time(seconds=42).to_msg())
+        cloud = point_cloud2.create_cloud_xyz32(header, np.vstack((pin, sparse, barrier)))
+
+        wait_until(executor, lambda: publisher.get_subscription_count() > 0
+                   and detector.objects_publisher.get_subscription_count() > 0)
+        publisher.publish(cloud)
+        wait_until(executor, lambda: len(received) == 1)
+
+        assert received[0].header == header
+        published_pin, *unknowns = sorted(received[0].obstacles, key=lambda obj: obj.center.x)
+        assert published_pin.label == "pin"
+        assert published_pin.radius == pytest.approx(0.225, abs=0.02)
+        assert len(unknowns) > 1
+        assert all(obj.label == "unknown" and obj.radius <= 0.075 for obj in unknowns)
+        assert [obj.center.x for obj in unknowns] == pytest.approx([9.5] * len(unknowns))
+        y = np.linspace(samples[0, 1], samples[-1, 1], 101)
+        distances = np.abs(y[:, None] - np.array([obj.center.y for obj in unknowns]))
+        assert (distances <= [obj.radius for obj in unknowns]).any(axis=1).all()
     finally:
         executor.shutdown()
         peer.destroy_node()
