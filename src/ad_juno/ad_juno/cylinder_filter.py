@@ -284,13 +284,14 @@ def _cover_unknown(points):
     """Cover a large cluster with bounded circles centred on occupied returns."""
     # Leave half the radius for gaps between returns in the same cluster.
     cell_width = MAX_UNKNOWN_RADIUS / np.sqrt(2.0)
-    cells, cell_ids = np.unique(
-        np.floor(points[:, :2] / cell_width), axis=0, return_inverse=True
-    )
-    lower = np.full((len(cells), 3), np.inf)
-    upper = np.full_like(lower, -np.inf)
-    np.minimum.at(lower, cell_ids, points)
-    np.maximum.at(upper, cell_ids, points)
+    cells = np.floor(points[:, :2] / cell_width)
+    order = np.lexsort((cells[:, 1], cells[:, 0]))
+    x, y = cells[order].T
+    boundary = (x[1:] != x[:-1]) | (y[1:] != y[:-1])
+    starts = np.flatnonzero(np.r_[True, boundary])
+    grouped = points[order]
+    lower = np.minimum.reduceat(grouped, starts, axis=0, dtype=float)
+    upper = np.maximum.reduceat(grouped, starts, axis=0, dtype=float)
     centers = ((lower + upper) / 2.0).tolist()
     return [Obstacle(tuple(center), MAX_UNKNOWN_RADIUS, "unknown") for center in centers]
 
