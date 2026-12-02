@@ -41,7 +41,10 @@ def _scene():
     y, z = np.meshgrid(np.linspace(-1.0, 1.0, 30), np.linspace(0.25, 1.15, 15))
     wall = np.column_stack((np.full(y.size, 13.0), y.ravel(), z.ravel()))
     touching_pin = pin + (4.8, 0.0, 0.0)
-    return ground, np.vstack((ground, pin, cone, wall, touching_pin, [[15.0, -3.0, 0.6]]))
+    x, z = np.meshgrid(np.linspace(4.0, 14.0, 101), np.linspace(0.25, 1.15, 10))
+    barrier = np.column_stack((x.ravel(), np.full(x.size, 3.0), z.ravel()))
+    scene = np.vstack((ground, pin, cone, wall, touching_pin, barrier, [[15.0, -3.0, 0.6]]))
+    return ground, scene
 
 
 def test_team_roi_publishes_all_obstacles_with_labels():
@@ -113,8 +116,20 @@ def test_team_roi_publishes_all_obstacles_with_labels():
                 raise AssertionError(f"missing {label} at {(x, y)}")
             if label == "pin":
                 assert abs(item.radius - 0.225) < 0.03
-            if x == 13.0:
-                assert item.radius >= 0.99
+
+        unknowns = [item for item in objects[0].obstacles if item.label == "unknown"]
+        radii = np.array([item.radius for item in unknowns])
+        assert (radii <= 0.25).all()
+        centers = np.array([(item.center.x, item.center.y, item.center.z) for item in unknowns])
+        road_xy = (centers @ rotation.T + origin)[:, :2]
+        trackside = road_xy[:, 1] > 2.0
+        barrier_centers, barrier_radii = road_xy[trackside], radii[trackside]
+        assert len(barrier_centers) > 1
+        assert (barrier_centers[:, 1] - barrier_radii > 0.0).all()
+        span = np.linspace([4.0, 3.0], [14.0, 3.0], 1001)
+        distances = np.linalg.norm(span[:, None, :] - barrier_centers, axis=2)
+        assert (distances <= barrier_radii).any(axis=1).all()
+
         assert clouds[0].width > 0
         assert any(box.type == Marker.CUBE for box in boxes[0].markers if box.action == Marker.ADD)
         assert not objects[1].obstacles and clouds[1].width == 0

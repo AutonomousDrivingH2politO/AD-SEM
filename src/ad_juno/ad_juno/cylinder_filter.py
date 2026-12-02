@@ -17,6 +17,7 @@ except ModuleNotFoundError as exc:
 
 
 VOXEL_SIZE = 0.06
+MAX_UNKNOWN_RADIUS = 0.25
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,22 @@ class CylinderFilter:
         if len(heights) < 2 or np.ptp(heights) < self.min_visible_height:
             return None
         return center, radius
+
+
+def cover_unknown(points):
+    """Cover an oversized unknown with bounded circles in the ground plane."""
+    # Leave half the radius for gaps between returns without filling empty cells.
+    cell_width = MAX_UNKNOWN_RADIUS / np.sqrt(2.0)
+    cells = np.floor(points[:, :2] / cell_width)
+    order = np.lexsort((cells[:, 1], cells[:, 0]))
+    x, y = cells[order].T
+    boundary = (x[1:] != x[:-1]) | (y[1:] != y[:-1])
+    starts = np.flatnonzero(np.r_[True, boundary])
+    grouped = points[order]
+    lower = np.minimum.reduceat(grouped, starts, axis=0, dtype=float)
+    upper = np.maximum.reduceat(grouped, starts, axis=0, dtype=float)
+    centers = ((lower + upper) / 2.0).tolist()
+    return [Obstacle(tuple(center), MAX_UNKNOWN_RADIUS, "unknown") for center in centers]
 
 
 def _fits_corner(surface, points, circle_errors, tolerance):

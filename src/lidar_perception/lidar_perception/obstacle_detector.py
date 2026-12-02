@@ -12,7 +12,7 @@ from sensor_msgs_py import point_cloud2
 from tf2_ros import Buffer, TransformListener, TransformException
 from visualization_msgs.msg import Marker, MarkerArray
 
-from ad_juno.cylinder_filter import CylinderFilter
+from ad_juno.cylinder_filter import MAX_UNKNOWN_RADIUS, CylinderFilter, cover_unknown
 
 
 CLUSTER_COLORS = [
@@ -223,11 +223,15 @@ class ObstacleDetector(Node):
             rows = np.concatenate([source_rows[i] for i in obstacle_voxels[members]])
             level_points = (xyz[rows] - ground_origin) @ ground_basis
             fit = self.pin_filter.classify_cluster(level_points)
-            location = np.asarray(fit.center) @ ground_basis.T + ground_origin
-            objects.obstacles.append(Obstacle(
-                center=Point(x=float(location[0]), y=float(location[1]), z=float(location[2])),
-                radius=fit.radius, label=fit.label,
-            ))
+            circles = (fit,)
+            if fit.label == "unknown" and fit.radius > MAX_UNKNOWN_RADIUS:
+                circles = cover_unknown(level_points)
+            for circle in circles:
+                location = np.asarray(circle.center) @ ground_basis.T + ground_origin
+                objects.obstacles.append(Obstacle(
+                    center=Point(x=float(location[0]), y=float(location[1]), z=float(location[2])),
+                    radius=circle.radius, label=circle.label,
+                ))
             if len(cluster) < 10:
                 continue
             minimum, maximum = cluster.min(axis=0), cluster.max(axis=0)
