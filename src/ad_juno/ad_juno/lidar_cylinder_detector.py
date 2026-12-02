@@ -21,7 +21,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from tf2_sensor_msgs.tf2_sensor_msgs import transform_points
 
 
-from ad_juno.cylinder_filter import CylinderFilter
+from ad_juno import cylinder_filter
 
 
 XYZ_FIELDS = ("x", "y", "z")
@@ -66,7 +66,7 @@ class LidarCylinderDetector(Node):
             "output_topic": "/lidar/cylinder_hits",
             "objects_topic": "/lidar/objects",
             "geometry_frame": "base_link",
-            **asdict(CylinderFilter()),
+            **asdict(cylinder_filter.CylinderFilter()),
         }
         descriptions = {
             "ground_z": (
@@ -95,7 +95,11 @@ class LidarCylinderDetector(Node):
         if len(topics) != len(set(topics)):
             raise ValueError("input_topic, objects_topic and output_topic must differ")
 
-        self.geometry = CylinderFilter(**settings)
+        self.geometry = cylinder_filter.CylinderFilter(**settings)
+        if cylinder_filter.crop_and_voxelize is None:
+            self.get_logger().warning("LiDAR crop/voxel backend: NumPy fallback")
+        else:
+            self.get_logger().info("LiDAR crop/voxel backend: native C++")
         self.tf_buffer = Buffer(node=self)
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pending_clouds = deque(maxlen=MAX_PENDING_CLOUDS)
