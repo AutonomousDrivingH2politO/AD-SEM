@@ -1,0 +1,31 @@
+# RoboSense EMX as mounted on Juno, for CARLA (obstacle_scenario_bafe.py)
+# Datasheet: 192 beams, ~2,880,000 pts/s, 120 x 20 deg, 0.08 x 0.10 deg, +-5 cm @ 1 sigma, up to 20 Hz.
+# Vertical FOV from the EMX user guide: -12 / +8 deg (sensor frame).
+#
+# Launch the planner with the same mount (these are the launch defaults):
+#   lidar_x:=2.5 lidar_z:=1.2 lidar_pitch:=-7.0 lidar_lower_fov:=-12.0 lidar_min_range:=1.5
+lidar:
+  channels: 192
+  range: 50.0                   # the course needs ~40-50 m (datasheet: 200 m @ 10 %)
+  points_per_second: 2880000    # 192 ch x 1500 pts x 10 Hz -> 0.08 deg horizontal step
+  rotation_frequency: 10.0
+  horizontal_fov: 120.0
+  upper_fov: 8.0
+  lower_fov: -12.0
+  noise_stddev: 0.05            # +-5 cm at 1 sigma
+  dropoff_general_rate: 0.0
+  dropoff_intensity_limit: 1.0
+  dropoff_zero_intensity: 0.0
+  min_range_postfilter: 1.5     # not a CARLA attribute: roi_filter_bafe drops points < 1.5 m (lidar_min_range)
+
+mount:                          # relative to the vehicle actor origin (CARLA: bbox centre, on the ground)
+  # Juno: x = 0.05 (ZED support base on the roof, ~1.05 m ahead of the rear axle), z = 1.20.
+  # In CARLA the ego is a Tesla Model 3 (roof ~1.45 m, front bumper at x ~ 2.4): at x = 0.05, z = 1.20
+  # the sensor would sit inside the cabin and see the hood. Same height and tilt, moved to the front
+  # bumper, keeps the perception geometry (blind zone, ground distance) of the real car.
+  x: 2.5
+  y: 0.0
+  z: 1.20                       # optical centre height; measure on Juno
+  roll: 0.0
+  pitch: -7.0                   # tilt down (negative = down in CARLA)
+  yaw: 0.0
