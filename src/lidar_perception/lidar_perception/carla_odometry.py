@@ -1,11 +1,9 @@
-
 import math
 
 import carla
-import rclpy
-
-from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
+import rclpy
 from rclpy.node import Node
 from tf2_ros import TransformBroadcaster
 
@@ -17,29 +15,26 @@ def wrap_angle(angle):
 class CarlaOdometry(Node):
 
     def __init__(self):
-        super().__init__("carla_odometry")
-
-
-        client = carla.Client("localhost", 2000)
+        super().__init__('carla_odometry')
+        client = carla.Client('localhost', 2000)
         client.set_timeout(5.0)
 
         self.world = client.get_world()
-
         heroes = [
             actor
-            for actor in self.world.get_actors().filter("vehicle.*")
-            if actor.attributes.get("role_name") == "hero"
+            for actor in self.world.get_actors().filter('vehicle.*')
+            if actor.attributes.get('role_name') == 'hero'
         ]
 
         if len(heroes) != 1:
             raise RuntimeError(
-                f"Expected one hero vehicle, found {len(heroes)}"
+                f'Expected one hero vehicle, found {len(heroes)}'
             )
 
         self.ego_id = heroes[0].id
 
         self.odom_pub = self.create_publisher(
-            Odometry, "/carla/ego/odom", 10
+            Odometry, '/carla/ego/odom', 10
         )
 
         self.tf_broadcaster = TransformBroadcaster(self)
@@ -54,7 +49,7 @@ class CarlaOdometry(Node):
         )
 
         self.get_logger().info(
-            f"CARLA odometry started | ego ID: {self.ego_id}"
+            f'CARLA odometry started | ego ID: {self.ego_id}'
         )
 
     def update(self):
@@ -63,7 +58,7 @@ class CarlaOdometry(Node):
 
         if actor is None:
             self.get_logger().warn(
-                "Hero actor missing from snapshot"
+                'Hero actor missing from snapshot'
             )
             return
 
@@ -139,30 +134,25 @@ class CarlaOdometry(Node):
 
         # Publish nav_msgs/Odometry
         odom = Odometry()
-
         odom.header.stamp.sec = sec
         odom.header.stamp.nanosec = nanosec
-        odom.header.frame_id = "odom"
-        odom.child_frame_id = "ego"
-
+        odom.header.frame_id = 'odom'
+        odom.child_frame_id = 'ego'
         odom.pose.pose.position.x = x
         odom.pose.pose.position.y = y
         odom.pose.pose.position.z = z
-
         odom.pose.pose.orientation.z = qz
         odom.pose.pose.orientation.w = qw
-
         odom.twist.twist.linear.x = vx
         odom.twist.twist.linear.y = vy
         odom.twist.twist.angular.z = wz
-
         self.odom_pub.publish(odom)
 
         # Publish odom -> ego dynamic TF
         tf_msg = TransformStamped()
 
         tf_msg.header = odom.header
-        tf_msg.child_frame_id = "ego"
+        tf_msg.child_frame_id = 'ego'
 
         tf_msg.transform.translation.x = x
         tf_msg.transform.translation.y = y
@@ -191,5 +181,5 @@ def main(args=None):
         rclpy.shutdown()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -7,12 +7,13 @@ import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy
-from std_msgs.msg import Float64, Bool
+from std_msgs.msg import Float64, Float32, Bool
 from shared_objects.Motor import Stepper
 from shared_objects.ROS_utils import Topics
 from pathlib import Path
 from datetime import datetime
 
+from pytrinamic.tmcl import TMCLReplyStatusError
 TRANSMISSION_RATIO = 14
 MAX_ANGLE = 10
 STEP_ANGLE = 1.8
@@ -35,6 +36,7 @@ class SteeringNode(Node):
             interface="can",
             data_rate=1000000,
             module_id=3,
+            host_id=3,
             max_velocity=80_000,
             max_acc=50_000,
             MaxDeceleration=50_000,
@@ -45,6 +47,8 @@ class SteeringNode(Node):
 
         self.latest_angle = 0.0
         self.counter = 0
+        self._speed = 0.0
+        self._is_frozen = False
 
         home_dir = Path.home()
         debug_path = str(home_dir / "AD-SEM" / "DEBUG")
@@ -84,12 +88,15 @@ class SteeringNode(Node):
         self.stop_sub = self.create_subscription(
             Bool, topic_names["stop"], self.callback_stop, qos_profile
         )
+        self.speed_sub = self.create_subscription(Float32 ,topic_names["speed"],self.callback_speed, qos_profile)
 
         self.get_logger().info(
             "Steering node initialized (direct move_to, firmware ramp)"
         )
         
 
+    def callback_speed(self, msg):
+        self._speed = msg.data
 
     def _init_csv_logger(self):
         try:
@@ -175,7 +182,16 @@ class SteeringNode(Node):
             self._writer_thread.join(timeout=5.0)
 
     def callback_stepangle(self, msg):
-        if self._stopped:
+        should_freeze = self._stopped and self._speed < 2.0
+        
+        if should_freeze and not self._is_frozen:
+            self.get_logger().info("Speed < 2.0 while stopped => steering frozen")
+            self._is_frozen = True
+        elif not should_freeze and self._is_frozen:
+            self.get_logger().info("Steering resumed")
+            self._is_frozen = False
+
+        if self._is_frozen:
             return
 
         raw = msg.data
@@ -196,14 +212,18 @@ class SteeringNode(Node):
             self._save_debug(angle, target_position)
             self.counter += 1
 
-        self.steering.move_stepper(target_position)
-
+        try:
+            self.steering.move_stepper(target_position)
+            self.logger.info(f"Moved to the Angle: {angle:.3f}°, Target Pos: {target_position}")
+        except TMCLReplyStatusError as e:
+            self.get_logger().warn(f"TMCL reply error on move_to({target_position}): {e}")
+            
     def callback_stop(self, msg):
         self._stopped = msg.data
         if self._stopped:
-            self.get_logger().info("Stop received — steering frozen")
+            self.get_logger().info("Stop intent received")
         else:
-            self.get_logger().info("Stop released — steering resumed")
+            self.get_logger().info("Stop intent released")
 
         if self.debug:
             self.logger.info("Debug mode enabled")

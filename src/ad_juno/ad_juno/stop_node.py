@@ -17,6 +17,9 @@ import shared_objects
 from shared_objects.ROS_utils import Topics
 from shared_objects.stop_utils_new_v1 import analysis
 from shared_objects.Motor import Stepper
+from std_srvs.srv import Trigger
+# The brake without active slip detection
+#from shared_objects.TestBrakeMotor import TestBrakeMotor as Stepper 
 import threading
 from rclpy.qos import (
     QoSProfile,
@@ -37,6 +40,11 @@ CSV_FIELDS = [
     "error_msg",
     "brake_motor_params",
     "brake_call_args",
+    "actual_pos",
+    "target_pos",
+    "encoder_pos",
+    "slip",
+    "corrections",
 ]
 
 T = TypeVar("T")
@@ -47,14 +55,19 @@ def unwrap_nullable(value: T | None, error_msg: str) -> T:
     if value is None:
         raise ValueError(error_msg)
     return value
-
+def _json_default(o):
+    if hasattr(o, "item"):      # numpy scalars (int64, float64, bool_)
+        return o.item()
+    if hasattr(o, "tolist"):    # numpy arrays
+        return o.tolist()
+    return str(o)
 class StopSignDetector(Node):
     def __init__(self):
         super().__init__("stop_node", parameter_overrides=[])
         self.logger = self.get_logger()
 
         self.debug = (
-            self.declare_parameter("debug", False).get_parameter_value().bool_value
+            self.declare_parameter("debug", True).get_parameter_value().bool_value
         )
         self.debug = self.get_parameter("debug").value
 
@@ -66,14 +79,16 @@ class StopSignDetector(Node):
 
         self.declare_parameter("one_shot", True)
         self.one_shot = self.get_parameter("one_shot").value
-
+        self.brake_srv = self.create_service(
+            Trigger, "trigger_brake", self.handle_trigger_brake
+        )
         self.enable    = True
         self.count_stop = 0
         self.count_img  = 0
 
         self.threshold_stop = 1
     
-        self.threshold_img  = 3 
+        self.threshold_img  = 6
 
         self.bridge     = CvBridge()
         self.is_waiting = False
@@ -110,6 +125,30 @@ class StopSignDetector(Node):
 
         self.get_logger().info("StopSignDetector node has been started")
 
+    def handle_trigger_brake(self, request, response):
+        if self.is_waiting:
+            response.success = False
+            response.message = "Brake already in progress; ignoring."
+            return response
+
+        self.get_logger().info("Manual brake trigger received (service).")
+        self.is_waiting = True
+        self.enable     = False
+        self.count_stop = 0
+
+        self.stop_pub.publish(Bool(data=True))
+        self._log_csv(
+            "brake_trigger_manual",
+            brake_motor_params=self._brake_motor_params_snapshot,
+            brake_call_args=self._brake_call_args_snapshot,
+        )
+
+        threading.Thread(target=self._brake_sequence, daemon=True).start()
+
+        response.success = True
+        response.message = "Brake sequence started."
+        return response
+
     def _init_debug_csv(self, configured_path: str) -> None:
         self._csv_file = None
         self._csv_writer = None
@@ -117,12 +156,17 @@ class StopSignDetector(Node):
         self._brake_call_args_snapshot = ""
 
         try:
-            if not configured_path:
+            self.debug_csv_path = os.path.expanduser(configured_path) if configured_path else ""
+
+            # If empty or a directory, build a timestamped filename inside it
+            if not self.debug_csv_path or os.path.isdir(self.debug_csv_path):
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                configured_path = os.path.expanduser(
-                    f"~/stop_node_debug_{ts}.csv"
-                )
-            self.debug_csv_path = os.path.expanduser(configured_path)
+                base_dir = self.debug_csv_path or os.path.expanduser("~")
+                os.makedirs(base_dir, exist_ok=True)
+                self.debug_csv_path = os.path.join(base_dir, f"stop_node_debug_{ts}.csv")
+            else:
+                # ensure the parent dir exists for an explicit file path
+                os.makedirs(os.path.dirname(self.debug_csv_path) or ".", exist_ok=True)            
 
             new_file = not os.path.exists(self.debug_csv_path)
             self._csv_file = open(self.debug_csv_path, "a", newline="", buffering=1)
@@ -173,7 +217,7 @@ class StopSignDetector(Node):
                 if isinstance(v, float):
                     row[k] = f"{v:.4f}"
                 elif isinstance(v, (list, tuple, dict)):
-                    row[k] = json.dumps(v, separators=(",", ":"))
+                    row[k] = json.dumps(v, separators=(",", ":"), default=_json_default)
                 else:
                     row[k] = v
             self._csv_writer.writerow(row)
@@ -205,10 +249,11 @@ class StopSignDetector(Node):
                 self.get_logger().error(f"Image could not be published: {e}")
 
             for det in details.get("confirmed", []) if isinstance(details, dict) else []:
+                box = det.get("box")
                 self._log_csv(
                     "detection",
-                    conf=det.get("conf"),
-                    box=det.get("box"),
+                    conf=float(det.get("conf")) if det.get("conf") is not None else None,
+                    box=[int(x) for x in box] if box is not None else None,
                 )
 
             if result:
@@ -235,15 +280,15 @@ class StopSignDetector(Node):
             else:
                 self.count_stop = 0
 
-        if self.debug:
-            confirmed = details.get('confirmed', [])
-            for det in confirmed:
+            if self.debug:
+                confirmed = details.get('confirmed', [])
+                for det in confirmed:
+                    self.logger.info(
+                        f"Stop sign confirmed: Box={det['box']}  conf={det['conf']:.2f}"
+                    )
                 self.logger.info(
-                    f"Stop sign confirmed: Box={det['box']}  conf={det['conf']:.2f}"
+                    f"Stop detection count: {self.count_stop}/{self.threshold_stop}"
                 )
-            self.logger.info(
-                f"Stop detection count: {self.count_stop}/{self.threshold_stop}"
-            )
 
     def end_waiting(self):
         stop_msg = Bool(data=False)
@@ -269,7 +314,7 @@ class StopSignDetector(Node):
         status = "success"
         err_msg = ""
         try:
-            self.brake.brake()
+            self.brake.brake(log=self._log_csv)
             self.get_logger().info("Brake complete.")
         except Exception as e:
             status = "error"

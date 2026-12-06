@@ -31,7 +31,7 @@ import time
 
 from pytrinamic.connections import ConnectionManager
 from pytrinamic.modules import TMCM1260
-
+from pytrinamic.tmcl import TMCLReplyStatusError
 
 # ---------------------------------------------------------------------------
 # Mapping: params.json key  →  AP attribute name on motor.AP
@@ -81,6 +81,7 @@ _PARAM_MAP: dict[str, str | list[str]] = {
     # Exposed here so the JSON can document intent, but PWMMode is also
     # enforced in _FIXED_PARAMS below to guarantee StealthChop stays off.
     "PWMMode":          "PWMMode",
+    "SmartEnergyThresholdSpeed": "SmartEnergyThresholdSpeed",
 }
 
 # Parameters that are always forced to a fixed value regardless of the JSON,
@@ -92,7 +93,7 @@ _FIXED_PARAMS: dict[str, int] = {
     # reduces holding torque at low speed, which is exactly when the brake is
     # under load.  PWMMode=0 forces SpreadCycle (full torque, deterministic
     # current control) regardless of what the JSON says.
-    "PWMMode":         0,
+    #"PWMMode":         0,
 }
 
 
@@ -122,6 +123,7 @@ class Stepper:
         # ── Connection args ────────────────────────────────────────────────
         data_rate: int = 1_000_000,
         port: str | None = None,
+        host_id: int = 2,
     ):
         """
         Args:
@@ -138,12 +140,15 @@ class Stepper:
                              Typically loaded via Stepper.from_json().
             data_rate:       CAN bus data rate in bps (ignored for USB).
             port:            Override the default port ("can1" / "/dev/ttyACM0").
+            host_id:         TMCL host id used for the SocketCAN reply filter.
+                    Must be unique per process sharing the bus.
         """
         # ── Connection ────────────────────────────────────────────────────
         if interface == "can":
             _port = port or "can1"
             conn_str = (
-                f"--interface socketcan_tmcl --port {_port} --data-rate {data_rate}"
+                f"--interface socketcan_tmcl --port {_port} "
+                f"--data-rate {data_rate} --host-id {host_id}"
             )
         elif interface == "usb":
             _port = port or "/dev/ttyACM0"
@@ -171,8 +176,8 @@ class Stepper:
             self.motor.set_axis_parameter(self.motor.AP.D1,               D1)
             self.motor.set_axis_parameter(self.motor.AP.StartVelocity,    1000)
             self.motor.set_axis_parameter(self.motor.AP.StopVelocity,     10000)
-            self.motor.set_axis_parameter(self.motor.AP.MaxCurrent,       200)
-            self.motor.set_axis_parameter(self.motor.AP.StandbyCurrent,   100)
+            self.motor.set_axis_parameter(self.motor.AP.MaxCurrent,       128)
+            self.motor.set_axis_parameter(self.motor.AP.StandbyCurrent,   8)
             self.motor.set_axis_parameter(self.motor.AP.SG2Threshold,     11)
             self.motor.set_axis_parameter(self.motor.AP.SmartEnergyStallVelocity,  7999774)
             self.motor.set_axis_parameter(self.motor.AP.SmartEnergyHysteresis,     15)
@@ -199,19 +204,21 @@ class Stepper:
         print(
             f"[Stepper] Initialized on {_port!r} "
             f"(interface={interface}, module_id={module_id}, "
+            f"host_id={host_id}, "
             f"mode={'params-dict' if params is not None else 'legacy'})"
         )
         print(self.motor.drive_settings)
 
     def _apply_params(self, params: dict) -> None:
-        """Iterate over the params dict, resolve AP names, and apply each value."""
         for key, value in params.items():
             mapping = _PARAM_MAP.get(key)
-
             if mapping is None:
-                print(f"[Stepper] WARNING: unknown param key {key!r} — skipped.")
-                continue
-
+                # Fallback: treat the key itself as a raw AP attribute name.
+                if hasattr(self.motor.AP, key):
+                    mapping = key
+                else:
+                    print(f"[Stepper] WARNING: unknown param key {key!r} — skipped.")
+                    continue
             targets: list[str] = [mapping] if isinstance(mapping, str) else mapping
 
             for ap_name in targets:
@@ -222,9 +229,11 @@ class Stepper:
                         "module — skipped."
                     )
                     continue
-                self.motor.set_axis_parameter(ap_id, value)
-                print(f"[Stepper]   AP.{ap_name} = {value}")
-
+                try:
+                    self.motor.set_axis_parameter(ap_id, value)
+                    print(f"[Stepper]   AP.{ap_name} = {value}")
+                except TMCLReplyStatusError as e:
+                    print(f"[Stepper] WARNING: AP.{ap_name}|ID={ap_id} = {value} rejected: {e}")    
     # ------------------------------------------------------------------
     # Alternate constructor — load from a JSON file
     # ------------------------------------------------------------------
@@ -300,14 +309,14 @@ class Stepper:
 
     def brake(
         self,
-        retract_ticks: int = -20_000,
+        retract_ticks: int = -24_500,
         brake_duration: float = 5.0,
         slip_threshold: int = 400,
-        approach_velocity: int = 30_000,
+        log=None,
     ) -> None:
         """
         Braking sequence:
-          1. Slow approach — take up rope slack without shock-loading.
+          1. Approach      — move to target at the configured MaxVelocity.
           2. Active hold   — 10 Hz slip-correction loop for brake_duration seconds.
           3. Return        — release and go back to start position.
 
@@ -315,27 +324,35 @@ class Stepper:
             retract_ticks:     Encoder ticks to wind the rope (sign = direction).
             brake_duration:    Seconds to hold under load.
             slip_threshold:    Ticks of slip before issuing a corrective move.
-            approach_velocity: Reduced velocity used for the initial take-up move.
+            log:               Optional callable log(event: str, **fields) for
+                               per-attempt logging (e.g. stop_node._log_csv).
         """
+        def emit(event, **fields):
+            if log is not None:
+                log(event, **fields)
+
         print("[Stepper] Starting timed brake...")
 
+        self.motor.set_axis_parameter(self.motor.AP.StandbyCurrent,   200)
+        print(f" Setting to StandbyCurrent : {self.motor.get_axis_parameter(self.motor.AP.StandbyCurrent)}")
         start_pos = self.get_actual_position()
         target_pos = start_pos + retract_ticks
+        corrections = 0
+        emit("brake_approach", actual_pos=start_pos, target_pos=target_pos)
 
-        # ── Step 1: Slow approach ─────────────────────────────────────────
-        original_velocity = self.motor.get_axis_parameter(self.motor.AP.MaxVelocity)
-        self.motor.set_axis_parameter(self.motor.AP.MaxVelocity, approach_velocity)
-
-        print(
-            f"[Stepper] Slow approach {start_pos} -> {target_pos} "
-            f"at v={approach_velocity}"
-        )
+        # ── Step 1: Approach at the configured MaxVelocity ────────────────
+        print(f"[Stepper] Approach {start_pos} -> {target_pos}")
         self.move_to_position(target_pos)
 
         while not self.motor.get_position_reached():
             time.sleep(0.05)
 
-        self.motor.set_axis_parameter(self.motor.AP.MaxVelocity, original_velocity)
+        emit(
+            "brake_hold_start",
+            actual_pos=self.get_actual_position(),
+            encoder_pos=self.get_encoder_position(),
+            target_pos=target_pos,
+        )
 
         # ── Step 2: Active hold with slip correction ──────────────────────
         print(
@@ -350,9 +367,17 @@ class Stepper:
                 slip = abs(target_pos - encoder_pos)
 
                 if slip > slip_threshold:
+                    corrections += 1
                     print(
                         f"[Stepper] Slip detected ({slip} ticks). "
                         f"Correcting -> {target_pos}"
+                    )
+                    emit(
+                        "slip_detected",
+                        slip=slip,
+                        encoder_pos=encoder_pos,
+                        target_pos=target_pos,
+                        corrections=corrections,
                     )
                     self._sync_position_to_encoder()
                     self.move_to_position(target_pos)
@@ -376,6 +401,14 @@ class Stepper:
                 print(f"[Stepper] CAN error during hold: {exc}")
                 time.sleep(0.1)
 
+        emit(
+            "brake_hold_end",
+            actual_pos=self.get_actual_position(),
+            encoder_pos=self.get_encoder_position(),
+            target_pos=target_pos,
+            corrections=corrections,
+        )
+
         # ── Step 3: Sync then return ──────────────────────────────────────
         self._sync_position_to_encoder()
         print(f"[Stepper] Returning to start: {start_pos}")
@@ -386,6 +419,9 @@ class Stepper:
 
         print("[Stepper] Timed brake completed.")
 
+        self.motor.set_axis_parameter(self.motor.AP.StandbyCurrent,   8)
+        emit("brake_done", actual_pos=self.get_actual_position())
+        print(f" Setting back to StandbyCurrent is : {self.motor.get_axis_parameter(self.motor.AP.StandbyCurrent)}")
     # ------------------------------------------------------------------
     # Teardown
     # ------------------------------------------------------------------

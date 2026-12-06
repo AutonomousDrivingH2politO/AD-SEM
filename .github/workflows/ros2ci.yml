@@ -77,7 +77,7 @@ jobs:
           
           echo "Evaluating test results..."
           # This command checks the test outputs and will force the CI to fail if any test failed
-          colcon test-result --all
+          colcon test-result --all --verbose
 
       # 5. Upload test results for debugging (Runs even if tests fail)
       - name: Upload Test Results
@@ -85,4 +85,6 @@ jobs:
         if: always()
         with:
           name: colcon-test-results
-          path: build/*/test_results/*/*.xml
+          path: |
+            build/*/test_results/*/*.xml
+            build/*/pytest.xml
