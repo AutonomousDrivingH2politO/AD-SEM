@@ -13,6 +13,7 @@ ros2 bag record \
   /commands/speed \
   /commands/stop \
   /controller_server/transition_event \
+  /debug/throttle \
   /diagnostics \
   /global_costmap/costmap \
   /global_costmap/costmap_raw \
@@ -52,6 +53,7 @@ ros2 bag record \
   /waypoints \
   /zed/joint_states \
   /zed/zed_description \
+  /zed/zed_node/imu/data \
   /zed/zed_node/odom \
   /zed/zed_node/point_cloud/cloud_registered \
   /zed/zed_node/pose/filtered

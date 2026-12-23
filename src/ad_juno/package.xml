@@ -53,6 +53,7 @@
   <!--   <doc_depend>doxygen</doc_depend> -->
 
   <depend>std_msgs</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>rclpy</depend>
     <!--depend>shared_objects</depend-->
   <depend>tf2_geometry_msgs</depend>

@@ -4,6 +4,7 @@ class Topics:
         self.topic_names={
                         'speed':'ECU/speed',
                         'throttle':"ECU/throttle",
+                        'throttle_debug':"debug/throttle",
                         'rpm':'ECU/rpm',
                         'steering':"commands/KalmanAngle",
                         'requested_speed':"commands/speed",

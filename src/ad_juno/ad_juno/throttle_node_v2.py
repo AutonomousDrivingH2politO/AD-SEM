@@ -12,9 +12,11 @@ Topics (adapt to your shared_objects.ROS_utils.Topics mapping):
   - stop             (std_msgs/Bool)    : external emergency stop
   - model_enable     (std_msgs/Bool)    : perception / segmentation ready
   - engine_enable    (std_msgs/Bool)    : ECU says ICE is allowed to run
+  - throttle_debug   (diagnostic_msgs/DiagnosticArray) : timestamped internal state for rosbags
 """
 
 import rclpy
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.duration import Duration
@@ -47,6 +49,8 @@ class ThrottleSafeHyst(Node):
         self._model_enable = False
         self._engine_enable = True
         self._valve_open = False
+        self._speed = float("nan")  # km/h, NaN until the first speed sample (debug only)
+        self._throttle_cmd = 0.0  # last command sent (debug only)
         self.open_timeout_dur = Duration(seconds=self.open_timeout_sec)
         self.lockout_dur = Duration(seconds=self.lockout_sec)
         self._last_speed_ts: Duration | None = None  # reset every cb_speed call
@@ -57,10 +61,17 @@ class ThrottleSafeHyst(Node):
         cmd_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         speed_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         flag_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
+        debug_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         # ------------------------------------------------
 
         self.debug = (
             self.declare_parameter("debug", False).get_parameter_value().bool_value
+        )
+        # Independent from `debug` (console logs) so that bags always contain the state
+        self.publish_debug = (
+            self.declare_parameter("publish_debug", True)
+            .get_parameter_value()
+            .bool_value
         )
 
         # -------------- Publishers & subs --------------
@@ -82,6 +93,12 @@ class ThrottleSafeHyst(Node):
 
         # Periodic timer to enforce timeout even if no new speed arrives
         self.create_timer(self.check_period, self.watchdog)
+
+        if self.publish_debug:
+            self.debug_pub = self.create_publisher(
+                DiagnosticArray, tn["throttle_debug"], debug_qos
+            )
+            self.create_timer(self.check_period, self.publish_debug_state)
 
         self.get_logger().info("ThrottleSafeHyst node ready")
         self.get_logger().info(
@@ -116,6 +133,7 @@ class ThrottleSafeHyst(Node):
     # ==================================================
     def cb_speed(self, msg: Float32):
         speed = msg.data
+        self._speed = speed
         now = self.get_clock().now()
         self._last_speed_ts = now  # always update, regardless of valve state
 
@@ -185,12 +203,44 @@ class ThrottleSafeHyst(Node):
         msg = Float32()
         msg.data = value
         self.throttle_pub.publish(msg)
+        self._throttle_cmd = value
+        if self.publish_debug:
+            self.publish_debug_state()  # exact timestamp of every command
         if self.debug:
             self.logger.info(f"Published throttle command: {value:.2f}")
             self.logger.info(
                 f"Internal state → stop: {self._stop}, model_enable: {self._model_enable}, "
                 f"engine_enable: {self._engine_enable}, valve_open: {self._valve_open}"
             )
+
+    # ==================================================
+    # Helper: publish the timestamped internal state
+    # ==================================================
+    def publish_debug_state(self):
+        now = self.get_clock().now()
+        in_lockout = self._lockout_until is not None and now < self._lockout_until
+        state = {
+            "speed_kmh": f"{self._speed:.3f}",
+            "open_thresh_kmh": f"{self.open_thresh:.3f}",
+            "close_thresh_kmh": f"{self.close_thresh:.3f}",
+            "throttle_cmd": f"{self._throttle_cmd:.1f}",
+            # Flags as 0/1 so that they can be plotted directly
+            "valve_open": str(int(self._valve_open)),
+            "stop": str(int(self._stop)),
+            "model_enable": str(int(self._model_enable)),
+            "engine_enable": str(int(self._engine_enable)),
+            "in_lockout": str(int(in_lockout)),
+        }
+
+        status = DiagnosticStatus()
+        status.level = DiagnosticStatus.OK
+        status.name = self.get_name()
+        status.values = [KeyValue(key=k, value=v) for k, v in state.items()]
+
+        msg = DiagnosticArray()
+        msg.header.stamp = now.to_msg()
+        msg.status = [status]
+        self.debug_pub.publish(msg)
 
 
 # ------------------------------------------------------
